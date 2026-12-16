@@ -10,7 +10,13 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import inspect
+import os
+import shutil
+import tempfile
 import time
+import uuid
+
 import streamlit as st
 from google.genai.errors import ClientError, ServerError
 
@@ -29,12 +35,73 @@ SIMILARITY_THRESHOLD = 0.28
 st.set_page_config(page_title="StudyRAG", layout="wide")
 
 
-@st.cache_resource
-def get_services():
-    return HybridStudyStore(), PYQDatabase(), LazyPageQueue()
+def _init_with_path(cls, target_path: str):
+    """Instantiate a storage class with a session-specific path regardless of parameter name."""
+    sig = inspect.signature(cls.__init__)
+    for preferred in (
+        "persist_dir",
+        "persist_directory",
+        "db_path",
+        "chroma_dir",
+        "chroma_path",
+        "sqlite_path",
+        "db_file",
+        "path",
+        "storage_dir",
+    ):
+        if preferred in sig.parameters:
+            return cls(**{preferred: target_path})
+
+    positional_params = [
+        p
+        for name, p in sig.parameters.items()
+        if name != "self"
+        and p.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    ]
+    if positional_params:
+        return cls(**{positional_params[0].name: target_path})
+
+    raise RuntimeError(
+        f"{cls.__name__}.__init__() does not accept a custom path argument. "
+        "Add a path parameter (e.g., persist_dir or db_path) to enable per-user session isolation."
+    )
 
 
-store, pyq_db, lazy_queue = get_services()
+def init_session_workspace():
+    """Create a fresh, isolated temporary workspace for the current browser session."""
+    old_dir = st.session_state.get("session_dir")
+    st.session_state.store = None
+    st.session_state.pyq_db = None
+    st.session_state.lazy_queue = None
+
+    if old_dir and os.path.exists(old_dir):
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+    session_dir = os.path.join(tempfile.gettempdir(), f"studyrag_{uuid.uuid4().hex}")
+    os.makedirs(session_dir, exist_ok=True)
+
+    chroma_dir = os.path.join(session_dir, "study_chroma_db")
+    pyq_db_path = os.path.join(session_dir, "studyrag_pyq.db")
+    lazy_db_path = os.path.join(session_dir, "lazy_ocr_queue.db")
+
+    st.session_state.session_dir = session_dir
+    st.session_state.store = _init_with_path(HybridStudyStore, chroma_dir)
+    st.session_state.pyq_db = _init_with_path(PYQDatabase, pyq_db_path)
+    st.session_state.lazy_queue = _init_with_path(LazyPageQueue, lazy_db_path)
+    st.session_state.uploader_nonce = st.session_state.get("uploader_nonce", 0) + 1
+
+
+if "session_dir" not in st.session_state:
+    init_session_workspace()
+
+store = st.session_state.store
+pyq_db = st.session_state.pyq_db
+lazy_queue = st.session_state.lazy_queue
+nonce = st.session_state.uploader_nonce
 
 
 def _handle_api_error(err: Exception):
@@ -42,7 +109,7 @@ def _handle_api_error(err: Exception):
     if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
         st.error(
             "Gemini Free Tier quota limit reached (15 RPM or daily RPD limit). "
-            "Your indexed chunks and queued pages are safely saved locally—wait a minute or switch API keys and try again."
+            "Your indexed chunks and queued pages are saved in your current session—wait a minute or switch API keys and try again."
         )
     else:
         st.error(f"API error occurred: {msg}")
@@ -68,29 +135,35 @@ def retrieve_with_lazy_ocr(query_text: str, top_k: int = 3) -> tuple[list[dict],
 with st.sidebar:
     st.header("Course Workspace")
 
+    if st.session_state.pop("workspace_cleared", False):
+        st.success("Your private workspace has been cleared.")
+
     topics_count = len(pyq_db.get_all_topics())
     pyq_count = sum(r["frequency"] for r in pyq_db.get_topic_frequencies())
     notes_count = len(store.notes_docs)
     pending_pages = lazy_queue.get_pending_count()
 
     st.info(
-        f"**Saved in DB:** {notes_count} note chunks ({pending_pages} pages queued for lazy OCR) • "
+        f"**Saved in Session:** {notes_count} note chunks ({pending_pages} pages queued for lazy OCR) • "
         f"{topics_count} syllabus topics • {pyq_count} PYQs"
     )
 
     syllabus_file = st.file_uploader(
         "Official Syllabus (PDF / Image)",
         type=["pdf", "png", "jpg", "jpeg"],
+        key=f"syllabus_uploader_{nonce}",
     )
     notes_files = st.file_uploader(
         "Notes, Slides & Scans",
         type=["pdf", "png", "jpg", "jpeg"],
         accept_multiple_files=True,
+        key=f"notes_uploader_{nonce}",
     )
     pyq_files = st.file_uploader(
         "Past Exam Papers (PDF / Image)",
         type=["pdf", "png", "jpg", "jpeg"],
         accept_multiple_files=True,
+        key=f"pyq_uploader_{nonce}",
     )
     default_year = st.number_input(
         "Default Exam Year",
@@ -159,10 +232,8 @@ with st.sidebar:
                 _handle_api_error(e)
 
     if st.button("Clear Workspace", use_container_width=True):
-        store.clear_all()
-        pyq_db.reset()
-        lazy_queue.clear()
-        st.warning("All indexes and queued pages cleared.")
+        init_session_workspace()
+        st.session_state.workspace_cleared = True
         st.rerun()
 
 
