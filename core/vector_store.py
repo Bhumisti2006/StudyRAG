@@ -1,6 +1,8 @@
+from collections import OrderedDict
 import os
 import time
 import chromadb
+from chromadb.config import Settings
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -13,7 +15,8 @@ client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
 EMBED_MODEL = "gemini-embedding-001"
 
-_QUERY_EMB_CACHE: dict[str, list[float]] = {}
+_QUERY_EMB_CACHE: OrderedDict[str, list[float]] = OrderedDict()
+_MAX_EMB_CACHE = 500
 
 
 def get_embeddings(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> list[list[float]]:
@@ -24,6 +27,7 @@ def get_embeddings(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> l
     if task_type == "RETRIEVAL_QUERY" and len(texts) == 1:
         key = texts[0].strip().lower()
         if key in _QUERY_EMB_CACHE:
+            _QUERY_EMB_CACHE.move_to_end(key)
             return [_QUERY_EMB_CACHE[key]]
 
     vectors: list[list[float]] = []
@@ -47,14 +51,21 @@ def get_embeddings(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> l
                 raise
 
     if task_type == "RETRIEVAL_QUERY" and len(texts) == 1 and vectors:
-        _QUERY_EMB_CACHE[texts[0].strip().lower()] = vectors[0]
+        key = texts[0].strip().lower()
+        _QUERY_EMB_CACHE[key] = vectors[0]
+        _QUERY_EMB_CACHE.move_to_end(key)
+        if len(_QUERY_EMB_CACHE) > _MAX_EMB_CACHE:
+            _QUERY_EMB_CACHE.popitem(last=False)
 
     return vectors
 
 
 class HybridStudyStore:
     def __init__(self, persist_dir: str = "./study_chroma_db"):
-        self.chroma = chromadb.PersistentClient(path=persist_dir)
+        self.chroma = chromadb.PersistentClient(
+            path=persist_dir,
+            settings=Settings(allow_reset=True),
+        )
         self.collection = self.chroma.get_or_create_collection(
             name="studyrag_docs",
             metadata={"hnsw:space": "cosine"},
@@ -64,14 +75,16 @@ class HybridStudyStore:
         self._rebuild_bm25()
 
     def clear_all(self):
-        self.chroma.delete_collection("studyrag_docs")
+        try:
+            self.chroma.delete_collection("studyrag_docs")
+        except Exception:
+            self.chroma.reset()
         self.collection = self.chroma.get_or_create_collection(
             name="studyrag_docs",
             metadata={"hnsw:space": "cosine"},
         )
         self.notes_docs = []
         self.bm25 = None
-        _QUERY_EMB_CACHE.clear()
 
     def reset(self):
         self.clear_all()
