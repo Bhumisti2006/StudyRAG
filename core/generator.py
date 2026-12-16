@@ -1,9 +1,34 @@
+from collections import OrderedDict
+import hashlib
 import re
 from google.genai import types
 from core.llm_utils import generate_with_retry, generate_stream_with_retry
 
 CITATION_PATTERN = re.compile(r"\[([^\[\],]+),\s*Page\s*(\d+)\]", re.IGNORECASE)
-_ANSWER_CACHE: dict[str, str] = {}
+_ANSWER_CACHE: OrderedDict[str, str] = OrderedDict()
+_MAX_ANSWER_CACHE = 200
+
+
+def _build_answer_cache_key(query: str, chunks: list[dict]) -> str:
+    """Hashes query + exact chunk source/page/text so different users' files never collide."""
+    h = hashlib.sha256()
+    h.update(query.strip().lower().encode("utf-8"))
+    for ch in chunks:
+        meta = ch.get("metadata", {})
+        h.update(b"\x00")
+        h.update(str(meta.get("source", "")).encode("utf-8"))
+        h.update(b":")
+        h.update(str(meta.get("page", "")).encode("utf-8"))
+        h.update(b":")
+        h.update(ch.get("text", "").encode("utf-8"))
+    return h.hexdigest()
+
+
+def _answer_cache_put(key: str, value: str) -> None:
+    _ANSWER_CACHE[key] = value
+    _ANSWER_CACHE.move_to_end(key)
+    if len(_ANSWER_CACHE) > _MAX_ANSWER_CACHE:
+        _ANSWER_CACHE.popitem(last=False)
 
 
 def format_context(chunks: list[dict], max_chars_per_chunk: int = 900) -> str:
@@ -108,9 +133,9 @@ def validate_and_fix_citations(
 
 def generate_grounded_answer(query: str, chunks: list[dict], use_cache: bool = True) -> str:
     """Strict RAG: Answers student query strictly from retrieved note chunks with verified citations."""
-    chunk_sig = ",".join(c["id"] for c in chunks)
-    cache_key = f"{query.strip().lower()}::{chunk_sig}"
+    cache_key = _build_answer_cache_key(query, chunks)
     if use_cache and cache_key in _ANSWER_CACHE:
+        _ANSWER_CACHE.move_to_end(cache_key)
         return _ANSWER_CACHE[cache_key]
 
     context_block = format_context(chunks)
@@ -133,15 +158,15 @@ def generate_grounded_answer(query: str, chunks: list[dict], use_cache: bool = T
     )
     verified = validate_and_fix_citations(res.text or "", chunks, strict_line_citations=True)
     if use_cache:
-        _ANSWER_CACHE[cache_key] = verified
+        _answer_cache_put(cache_key, verified)
     return verified
 
 
 def generate_grounded_answer_stream(query: str, chunks: list[dict]):
     """Streams strict RAG tokens in real time and appends a verified citation tag if omitted."""
-    chunk_sig = ",".join(c["id"] for c in chunks)
-    cache_key = f"{query.strip().lower()}::{chunk_sig}"
+    cache_key = _build_answer_cache_key(query, chunks)
     if cache_key in _ANSWER_CACHE:
+        _ANSWER_CACHE.move_to_end(cache_key)
         yield _ANSWER_CACHE[cache_key]
         return
 
@@ -169,7 +194,7 @@ def generate_grounded_answer_stream(query: str, chunks: list[dict]):
     if verified != full_text and chunks:
         top_meta = chunks[0]["metadata"]
         yield f"\n\n*Verified Source: [{top_meta['source']}, Page {top_meta['page']}]*"
-    _ANSWER_CACHE[cache_key] = verified
+    _answer_cache_put(cache_key, verified)
 
 
 def generate_marks_model_answer(

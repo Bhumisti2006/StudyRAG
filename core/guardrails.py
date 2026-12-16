@@ -1,9 +1,10 @@
+from collections import OrderedDict
 from google.genai import types
 from pydantic import BaseModel
 from core.vector_store import HybridStudyStore
 from core.llm_utils import generate_with_retry
 
-_GATE_CACHE: dict[str, "SyllabusDecision"] = {}
+_MAX_SESSION_CACHE = 100
 
 
 class SyllabusDecision(BaseModel):
@@ -17,11 +18,42 @@ def _extract_topic_label(syllabus_text: str) -> str:
     return first_line.lstrip("#").strip()[:80]
 
 
+def _get_store_cache(store: HybridStudyStore) -> OrderedDict[tuple[int, str], "SyllabusDecision"]:
+    cache = getattr(store, "_gate_cache", None)
+    if cache is None:
+        cache = OrderedDict()
+        setattr(store, "_gate_cache", cache)
+    return cache
+
+
+def _get_store_version(store: HybridStudyStore) -> int:
+    """Changes whenever chunks are added/removed so newly uploaded syllabi never hit stale cache."""
+    try:
+        if hasattr(store, "collection") and store.collection is not None:
+            return int(store.collection.count())
+    except Exception:
+        pass
+    return len(getattr(store, "notes_docs", ()))
+
+
+def _cache_put(
+    cache: OrderedDict[tuple[int, str], "SyllabusDecision"],
+    key: tuple[int, str],
+    value: "SyllabusDecision",
+) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    if len(cache) > _MAX_SESSION_CACHE:
+        cache.popitem(last=False)
+
+
 def check_syllabus_boundary(query: str, store: HybridStudyStore) -> SyllabusDecision:
-    """Stage 1 Gate: Uses query cache + embedding thresholds before invoking an LLM judge."""
-    cache_key = query.strip().lower()
-    if cache_key in _GATE_CACHE:
-        return _GATE_CACHE[cache_key]
+    """Stage 1 Gate: Uses per-session cache + embedding thresholds before invoking an LLM judge."""
+    cache = _get_store_cache(store)
+    cache_key = (_get_store_version(store), query.strip().lower())
+    if cache_key in cache:
+        cache.move_to_end(cache_key)
+        return cache[cache_key]
 
     syllabus_hits = store.search_syllabus(query, top_k=3)
     if not syllabus_hits:
@@ -41,7 +73,7 @@ def check_syllabus_boundary(query: str, store: HybridStudyStore) -> SyllabusDeci
             matched_topic=_extract_topic_label(top_hit["text"]),
             reason=f"High syllabus alignment (similarity {top_score:.2f}).",
         )
-        _GATE_CACHE[cache_key] = decision
+        _cache_put(cache, cache_key, decision)
         return decision
 
     # Fast-path 2: Low semantic similarity -> clearly out of syllabus (0 LLM calls)
@@ -51,7 +83,7 @@ def check_syllabus_boundary(query: str, store: HybridStudyStore) -> SyllabusDeci
             matched_topic="None",
             reason=f"Topic does not match your uploaded syllabus (similarity {top_score:.2f}).",
         )
-        _GATE_CACHE[cache_key] = decision
+        _cache_put(cache, cache_key, decision)
         return decision
 
     # Borderline zone (0.34 <= score < 0.56): use LLM judge
@@ -77,5 +109,5 @@ Rules:
         ),
     )
     decision = SyllabusDecision.model_validate_json(res.text)
-    _GATE_CACHE[cache_key] = decision
+    _cache_put(cache, cache_key, decision)
     return decision
