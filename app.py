@@ -10,15 +10,18 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from collections import OrderedDict
 import gc
 import os
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 
 import streamlit as st
 from google.genai.errors import ClientError, ServerError
+from pydantic import ValidationError
 
 from core.ingestion import (
     process_study_file,
@@ -28,11 +31,46 @@ from core.ingestion import (
 from core.vector_store import HybridStudyStore
 from core.guardrails import check_syllabus_boundary
 from core.pyq_analyzer import PYQDatabase
-from core.generator import generate_grounded_answer_stream, generate_marks_model_answer
+from core.generator import (
+    generate_grounded_answer_stream,
+    generate_marks_model_answer,
+    validate_and_fix_citations,
+)
 
 SIMILARITY_THRESHOLD = 0.28
+_CLEANUP_LOCK = threading.Lock()
+_LAST_CLEANUP_TS = 0.0
+_CLEANUP_INTERVAL_SEC = 1800.0
+_STALE_WORKSPACE_AGE_SEC = 12 * 3600.0
 
 st.set_page_config(page_title="StudyRAG", layout="wide")
+
+
+def _cleanup_stale_workspaces(exclude_dir: str | None = None):
+    """Prunes abandoned studyrag_* temp directories older than 12 hours (throttled to every 30 min)."""
+    global _LAST_CLEANUP_TS
+    now = time.time()
+    with _CLEANUP_LOCK:
+        if now - _LAST_CLEANUP_TS < _CLEANUP_INTERVAL_SEC:
+            return
+        _LAST_CLEANUP_TS = now
+
+    tmp_root = tempfile.gettempdir()
+    exclude_abs = os.path.abspath(exclude_dir) if exclude_dir else None
+    try:
+        for entry in os.scandir(tmp_root):
+            if not entry.is_dir() or not entry.name.startswith("studyrag_"):
+                continue
+            entry_abs = os.path.abspath(entry.path)
+            if exclude_abs and entry_abs == exclude_abs:
+                continue
+            try:
+                if now - entry.stat().st_mtime > _STALE_WORKSPACE_AGE_SEC:
+                    shutil.rmtree(entry.path, ignore_errors=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def _release_session_chroma(store: HybridStudyStore | None):
@@ -95,17 +133,25 @@ def init_session_workspace():
     st.session_state.store = HybridStudyStore(persist_dir=chroma_dir)
     st.session_state.pyq_db = PYQDatabase(db_path=pyq_db_path)
     st.session_state.lazy_queue = LazyPageQueue(db_path=lazy_db_path, upload_dir=upload_dir)
+    st.session_state.answer_cache = OrderedDict()
     st.session_state.uploader_nonce = st.session_state.get("uploader_nonce", 0) + 1
+    st.session_state.workspace_nonce = st.session_state.get("workspace_nonce", 0) + 1
+    _cleanup_stale_workspaces(exclude_dir=session_dir)
 
 
 if "session_dir" not in st.session_state or "upload_dir" not in st.session_state:
     init_session_workspace()
 
+if "answer_cache" not in st.session_state:
+    st.session_state.answer_cache = OrderedDict()
+
 store = st.session_state.store
 pyq_db = st.session_state.pyq_db
 lazy_queue = st.session_state.lazy_queue
 upload_dir = st.session_state.upload_dir
+answer_cache = st.session_state.answer_cache
 nonce = st.session_state.uploader_nonce
+workspace_nonce = st.session_state.get("workspace_nonce", 0)
 
 
 def _handle_api_error(err: Exception):
@@ -115,8 +161,12 @@ def _handle_api_error(err: Exception):
             "Gemini Free Tier quota limit reached (15 RPM or daily RPD limit). "
             "Your indexed chunks and queued pages are saved in your current session—wait a minute or switch API keys and try again."
         )
+    elif "GEMINI_API_KEY" in msg:
+        st.error(msg)
+    elif isinstance(err, ValidationError):
+        st.error("Received an unexpected structured response from Gemini. Please try again.")
     else:
-        st.error(f"API error occurred: {msg}")
+        st.error(f"An error occurred: {msg}")
 
 
 def retrieve_with_lazy_ocr(query_text: str, top_k: int = 3) -> tuple[list[dict], float]:
@@ -127,9 +177,11 @@ def retrieve_with_lazy_ocr(query_text: str, top_k: int = 3) -> tuple[list[dict],
         with st.spinner(
             f"Indexing handwritten pages on demand ({lazy_queue.get_pending_count()} pages remaining)..."
         ):
-            new_records = process_pending_pages_batch(lazy_queue, batch_size=4)
-            if new_records:
-                store.add_chunks(new_records)
+            process_pending_pages_batch(
+                lazy_queue,
+                batch_size=4,
+                on_page_records=store.add_chunks,
+            )
             chunks, best_sim = store.hybrid_search_notes(query_text, top_k=top_k)
 
     return chunks, best_sim
@@ -179,7 +231,7 @@ with st.sidebar:
 
     st.divider()
 
-    if st.button("Index Workspace", type="primary", use_container_width=True):
+    if st.button("Index Workspace", type="primary", width="stretch"):
         if not syllabus_file and not notes_files and not pyq_files:
             st.warning("Upload at least one syllabus, notes, or past paper file first.")
         else:
@@ -197,7 +249,8 @@ with st.sidebar:
                         )
                         store.add_chunks(syl_chunks)
                         raw_syl = "\n\n".join(c.text for c in syl_chunks)
-                        pyq_db.extract_and_save_syllabus_topics(raw_syl)
+                        if raw_syl.strip():
+                            pyq_db.extract_and_save_syllabus_topics(raw_syl)
                         st.write(f"Syllabus done ({time.perf_counter() - t0:.1f}s)")
 
                     if notes_files:
@@ -227,18 +280,20 @@ with st.sidebar:
                                 upload_dir=upload_dir,
                             )
                             raw_pyq = "\n\n".join(c.text for c in pyq_chunks)
-                            pyq_db.parse_and_store_pyq(raw_pyq, default_year=int(default_year))
+                            if raw_pyq.strip():
+                                pyq_db.parse_and_store_pyq(raw_pyq, default_year=int(default_year))
                             st.write(f"PYQs extracted ({time.perf_counter() - t0:.1f}s)")
 
                     status.update(
                         label=f"Workspace indexed in {time.perf_counter() - t_start:.1f}s!",
                         state="complete",
                     )
+                st.session_state.uploader_nonce = st.session_state.get("uploader_nonce", 0) + 1
                 st.rerun()
-            except (ClientError, ServerError) as e:
+            except (ClientError, ServerError, ValidationError, ValueError, RuntimeError) as e:
                 _handle_api_error(e)
 
-    if st.button("Clear Workspace", use_container_width=True):
+    if st.button("Clear Workspace", width="stretch"):
         init_session_workspace()
         st.session_state.workspace_cleared = True
         st.rerun()
@@ -258,7 +313,7 @@ with tab_study:
         user_query = st.text_input(
             "Ask RAG (Strictly Grounded in Your Notes)",
             placeholder="e.g., State and prove Euler's formula for a connected planar graph",
-            key=f"query_input_{nonce}",
+            key=f"query_input_{workspace_nonce}",
         )
 
     if user_query:
@@ -284,7 +339,22 @@ with tab_study:
                         )
                     else:
                         t_gen = time.perf_counter()
-                        st.write_stream(generate_grounded_answer_stream(user_query, chunks))
+                        answer_slot = st.empty()
+                        with answer_slot:
+                            streamed_text = st.write_stream(
+                                generate_grounded_answer_stream(
+                                    user_query,
+                                    chunks,
+                                    cache=answer_cache,
+                                )
+                            )
+                        verified_text = validate_and_fix_citations(
+                            streamed_text if isinstance(streamed_text, str) else "",
+                            chunks,
+                            strict_line_citations=True,
+                        )
+                        if verified_text and verified_text != streamed_text:
+                            answer_slot.markdown(verified_text)
                         gen_sec = time.perf_counter() - t_gen
                         st.caption(
                             f"Stage latency — Guardrail: {gate_sec:.2f}s • Retrieval: {ret_sec:.2f}s • Generation: {gen_sec:.2f}s"
@@ -362,7 +432,7 @@ with tab_study:
                                     )
                                     st.caption(f"Mode: **{mode_label}**")
                                     st.markdown(model_ans)
-        except (ClientError, ServerError) as e:
+        except (ClientError, ServerError, ValidationError, ValueError, RuntimeError) as e:
             _handle_api_error(e)
     else:
         with col_right:
@@ -378,7 +448,7 @@ with tab_pyq:
     if not freq_rows:
         st.info("No past year questions indexed yet. Upload PYQ papers in the sidebar and click Index Workspace.")
     else:
-        st.dataframe(freq_rows, use_container_width=True, hide_index=True)
+        st.dataframe(freq_rows, width="stretch", hide_index=True)
         st.divider()
 
         topic_options = [row["topic"] for row in freq_rows]
@@ -424,5 +494,5 @@ with tab_pyq:
                             )
                             st.caption(f"Mode: **{mode_label}**")
                             st.markdown(drafted)
-                        except (ClientError, ServerError) as e:
+                        except (ClientError, ServerError, ValidationError, ValueError, RuntimeError) as e:
                             _handle_api_error(e)

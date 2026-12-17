@@ -1,11 +1,13 @@
 from collections import OrderedDict
 import hashlib
 import re
+import threading
 from google.genai import types
 from core.llm_utils import generate_with_retry, generate_stream_with_retry
 
-CITATION_PATTERN = re.compile(r"\[([^\[\],]+),\s*Page\s*(\d+)\]", re.IGNORECASE)
+CITATION_PATTERN = re.compile(r"\[([^\[\]]+?),\s*Page\s*(\d+)\]", re.IGNORECASE)
 _ANSWER_CACHE: OrderedDict[str, str] = OrderedDict()
+_ANSWER_CACHE_LOCK = threading.Lock()
 _MAX_ANSWER_CACHE = 200
 
 
@@ -24,11 +26,38 @@ def _build_answer_cache_key(query: str, chunks: list[dict]) -> str:
     return h.hexdigest()
 
 
-def _answer_cache_put(key: str, value: str) -> None:
-    _ANSWER_CACHE[key] = value
-    _ANSWER_CACHE.move_to_end(key)
-    if len(_ANSWER_CACHE) > _MAX_ANSWER_CACHE:
-        _ANSWER_CACHE.popitem(last=False)
+def _answer_cache_get(
+    key: str,
+    cache: OrderedDict[str, str] | None = None,
+) -> str | None:
+    if cache is not None:
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        return None
+    with _ANSWER_CACHE_LOCK:
+        if key in _ANSWER_CACHE:
+            _ANSWER_CACHE.move_to_end(key)
+            return _ANSWER_CACHE[key]
+    return None
+
+
+def _answer_cache_put(
+    key: str,
+    value: str,
+    cache: OrderedDict[str, str] | None = None,
+) -> None:
+    if cache is not None:
+        cache[key] = value
+        cache.move_to_end(key)
+        if len(cache) > _MAX_ANSWER_CACHE:
+            cache.popitem(last=False)
+        return
+    with _ANSWER_CACHE_LOCK:
+        _ANSWER_CACHE[key] = value
+        _ANSWER_CACHE.move_to_end(key)
+        if len(_ANSWER_CACHE) > _MAX_ANSWER_CACHE:
+            _ANSWER_CACHE.popitem(last=False)
 
 
 def format_context(chunks: list[dict], max_chars_per_chunk: int = 900) -> str:
@@ -83,11 +112,18 @@ def validate_and_fix_citations(
     default_meta = chunks[0]["metadata"]
     default_tag = f"[{default_meta['source']}, Page {default_meta['page']}]"
 
-    # Normalize parentheses, "Source:" prefixes, or "p." abbreviations
+    # Normalize bracketed and parenthesized citations, "Source:" prefixes, or "p." abbreviations
+    # Supports filenames containing commas and balanced parentheses (e.g., "GT (ch-5,8).pdf")
     cleaned = re.sub(
-        r"[\[\(]\s*(?:Source:\s*)?([^\[\]\(\),|]+?)\s*[,|]\s*(?:Page|p\.?)\s*(\d+)\s*[\]\)]",
+        r"\[\s*(?:Source:\s*)?([^\[\]]+?)\s*[,|]\s*(?:Page|p\.?)\s*(\d+)\s*\]",
         r"[\1, Page \2]",
         answer,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\(\s*(?:Source:\s*)?((?:[^\[\]\(\)]|\([^\[\]\(\)]*\))+?)\s*[,|]\s*(?:Page|p\.?)\s*(\d+)\s*\)",
+        r"[\1, Page \2]",
+        cleaned,
         flags=re.IGNORECASE,
     )
 
@@ -131,12 +167,18 @@ def validate_and_fix_citations(
     return "\n".join(fixed_lines)
 
 
-def generate_grounded_answer(query: str, chunks: list[dict], use_cache: bool = True) -> str:
+def generate_grounded_answer(
+    query: str,
+    chunks: list[dict],
+    use_cache: bool = True,
+    cache: OrderedDict[str, str] | None = None,
+) -> str:
     """Strict RAG: Answers student query strictly from retrieved note chunks with verified citations."""
     cache_key = _build_answer_cache_key(query, chunks)
-    if use_cache and cache_key in _ANSWER_CACHE:
-        _ANSWER_CACHE.move_to_end(cache_key)
-        return _ANSWER_CACHE[cache_key]
+    if use_cache:
+        cached = _answer_cache_get(cache_key, cache=cache)
+        if cached is not None:
+            return cached
 
     context_block = format_context(chunks)
     system_instruction = (
@@ -158,16 +200,20 @@ def generate_grounded_answer(query: str, chunks: list[dict], use_cache: bool = T
     )
     verified = validate_and_fix_citations(res.text or "", chunks, strict_line_citations=True)
     if use_cache:
-        _answer_cache_put(cache_key, verified)
+        _answer_cache_put(cache_key, verified, cache=cache)
     return verified
 
 
-def generate_grounded_answer_stream(query: str, chunks: list[dict]):
-    """Streams strict RAG tokens in real time and appends a verified citation tag if omitted."""
+def generate_grounded_answer_stream(
+    query: str,
+    chunks: list[dict],
+    cache: OrderedDict[str, str] | None = None,
+):
+    """Streams strict RAG tokens in real time and caches the citation-verified answer."""
     cache_key = _build_answer_cache_key(query, chunks)
-    if cache_key in _ANSWER_CACHE:
-        _ANSWER_CACHE.move_to_end(cache_key)
-        yield _ANSWER_CACHE[cache_key]
+    cached = _answer_cache_get(cache_key, cache=cache)
+    if cached is not None:
+        yield cached
         return
 
     context_block = format_context(chunks)
@@ -191,10 +237,7 @@ def generate_grounded_answer_stream(query: str, chunks: list[dict]):
 
     full_text = "".join(collected)
     verified = validate_and_fix_citations(full_text, chunks, strict_line_citations=True)
-    if verified != full_text and chunks:
-        top_meta = chunks[0]["metadata"]
-        yield f"\n\n*Verified Source: [{top_meta['source']}, Page {top_meta['page']}]*"
-    _answer_cache_put(cache_key, verified)
+    _answer_cache_put(cache_key, verified, cache=cache)
 
 
 def generate_marks_model_answer(

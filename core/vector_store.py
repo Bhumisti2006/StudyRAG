@@ -1,21 +1,18 @@
 from collections import OrderedDict
-import os
+import threading
 import time
 import chromadb
 from chromadb.config import Settings
-from dotenv import load_dotenv
-from google import genai
 from google.genai import types
 from google.genai.errors import ServerError, ClientError
 from rank_bm25 import BM25Okapi
 from core.ingestion import ChunkRecord
-
-load_dotenv()
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+from core.llm_utils import get_genai_client
 
 EMBED_MODEL = "gemini-embedding-001"
 
 _QUERY_EMB_CACHE: OrderedDict[str, list[float]] = OrderedDict()
+_EMB_CACHE_LOCK = threading.Lock()
 _MAX_EMB_CACHE = 500
 
 
@@ -26,9 +23,10 @@ def get_embeddings(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> l
 
     if task_type == "RETRIEVAL_QUERY" and len(texts) == 1:
         key = texts[0].strip().lower()
-        if key in _QUERY_EMB_CACHE:
-            _QUERY_EMB_CACHE.move_to_end(key)
-            return [_QUERY_EMB_CACHE[key]]
+        with _EMB_CACHE_LOCK:
+            if key in _QUERY_EMB_CACHE:
+                _QUERY_EMB_CACHE.move_to_end(key)
+                return [_QUERY_EMB_CACHE[key]]
 
     vectors: list[list[float]] = []
     batch_size = 50
@@ -36,7 +34,7 @@ def get_embeddings(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> l
         batch = texts[i : i + batch_size]
         for attempt in range(4):
             try:
-                res = client.models.embed_content(
+                res = get_genai_client().models.embed_content(
                     model=EMBED_MODEL,
                     contents=batch,
                     config=types.EmbedContentConfig(task_type=task_type, output_dimensionality=768),
@@ -52,10 +50,11 @@ def get_embeddings(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> l
 
     if task_type == "RETRIEVAL_QUERY" and len(texts) == 1 and vectors:
         key = texts[0].strip().lower()
-        _QUERY_EMB_CACHE[key] = vectors[0]
-        _QUERY_EMB_CACHE.move_to_end(key)
-        if len(_QUERY_EMB_CACHE) > _MAX_EMB_CACHE:
-            _QUERY_EMB_CACHE.popitem(last=False)
+        with _EMB_CACHE_LOCK:
+            _QUERY_EMB_CACHE[key] = vectors[0]
+            _QUERY_EMB_CACHE.move_to_end(key)
+            if len(_QUERY_EMB_CACHE) > _MAX_EMB_CACHE:
+                _QUERY_EMB_CACHE.popitem(last=False)
 
     return vectors
 
@@ -72,6 +71,7 @@ class HybridStudyStore:
         )
         self.notes_docs: list[dict] = []
         self.bm25: BM25Okapi | None = None
+        self._version: int = 0
         self._rebuild_bm25()
 
     def clear_all(self):
@@ -85,6 +85,7 @@ class HybridStudyStore:
         )
         self.notes_docs = []
         self.bm25 = None
+        self._version += 1
 
     def reset(self):
         self.clear_all()
@@ -103,6 +104,7 @@ class HybridStudyStore:
                 for r in records
             ],
         )
+        self._version += 1
         self._rebuild_bm25()
 
     def _rebuild_bm25(self):
@@ -119,6 +121,8 @@ class HybridStudyStore:
                 )
             tokenized = [doc["text"].lower().split() for doc in self.notes_docs]
             self.bm25 = BM25Okapi(tokenized)
+        else:
+            self.bm25 = None
 
     def search_syllabus(self, query: str, top_k: int = 3) -> list[dict]:
         existing = self.collection.get(where={"doc_type": "syllabus"})

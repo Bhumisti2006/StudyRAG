@@ -18,7 +18,7 @@ def _extract_topic_label(syllabus_text: str) -> str:
     return first_line.lstrip("#").strip()[:80]
 
 
-def _get_store_cache(store: HybridStudyStore) -> OrderedDict[tuple[int, str], "SyllabusDecision"]:
+def _get_store_cache(store: HybridStudyStore) -> OrderedDict[tuple[tuple[int, int], str], "SyllabusDecision"]:
     cache = getattr(store, "_gate_cache", None)
     if cache is None:
         cache = OrderedDict()
@@ -26,19 +26,20 @@ def _get_store_cache(store: HybridStudyStore) -> OrderedDict[tuple[int, str], "S
     return cache
 
 
-def _get_store_version(store: HybridStudyStore) -> int:
-    """Changes whenever chunks are added/removed so newly uploaded syllabi never hit stale cache."""
+def _get_store_version(store: HybridStudyStore) -> tuple[int, int]:
+    """Changes whenever chunks are added, overwritten, or cleared so syllabi never hit stale cache."""
+    mutation_ver = int(getattr(store, "_version", 0))
     try:
         if hasattr(store, "collection") and store.collection is not None:
-            return int(store.collection.count())
+            return (mutation_ver, int(store.collection.count()))
     except Exception:
         pass
-    return len(getattr(store, "notes_docs", ()))
+    return (mutation_ver, len(getattr(store, "notes_docs", ())))
 
 
 def _cache_put(
-    cache: OrderedDict[tuple[int, str], "SyllabusDecision"],
-    key: tuple[int, str],
+    cache: OrderedDict[tuple[tuple[int, int], str], "SyllabusDecision"],
+    key: tuple[tuple[int, int], str],
     value: "SyllabusDecision",
 ) -> None:
     cache[key] = value
@@ -108,6 +109,12 @@ Rules:
             response_schema=SyllabusDecision,
         ),
     )
+    if not res or not res.text:
+        return SyllabusDecision(
+            in_syllabus=False,
+            matched_topic="None",
+            reason="Could not verify syllabus alignment (empty model response).",
+        )
     decision = SyllabusDecision.model_validate_json(res.text)
     _cache_put(cache, cache_key, decision)
     return decision

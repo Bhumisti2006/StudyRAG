@@ -1,6 +1,11 @@
-import re
+import os
+import sys
 import time
 from dotenv import load_dotenv
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 load_dotenv()
 
@@ -8,7 +13,7 @@ from google.genai import types
 from pydantic import BaseModel
 from core.vector_store import HybridStudyStore
 from core.guardrails import check_syllabus_boundary
-from core.generator import generate_grounded_answer
+from core.generator import CITATION_PATTERN, generate_grounded_answer
 from core.llm_utils import generate_with_retry
 
 EVAL_SET = [
@@ -33,9 +38,6 @@ EVAL_SET = [
         "expected_in_syllabus": False,
     },
 ]
-
-CITATION_PATTERN = re.compile(r"\[([^\[\],]+),\s*Page\s*(\d+)\]", re.IGNORECASE)
-
 
 class FaithfulnessScore(BaseModel):
     score: int  # 1 to 5
@@ -78,6 +80,8 @@ Answer: {answer}
             response_schema=FaithfulnessScore,
         ),
     )
+    if not res or not res.text:
+        return 0
     return FaithfulnessScore.model_validate_json(res.text).score
 
 

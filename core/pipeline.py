@@ -3,7 +3,7 @@ from core.ingestion import process_study_file
 from core.vector_store import HybridStudyStore
 from core.guardrails import check_syllabus_boundary
 from core.pyq_analyzer import PYQDatabase
-from core.generator import generate_grounded_answer, generate_marks_model_answer
+from core.generator import generate_grounded_answer
 
 
 @dataclass
@@ -18,9 +18,14 @@ class RAGResponse:
 class StudyRAGPipeline:
     """Unified Ingestion + Hybrid Retrieval + Guardrailed Generation Pipeline."""
 
-    def __init__(self, similarity_threshold: float = 0.38):
-        self.store = HybridStudyStore()
-        self.pyq_db = PYQDatabase()
+    def __init__(
+        self,
+        similarity_threshold: float = 0.28,
+        persist_dir: str = "./study_chroma_db",
+        pyq_db_path: str = "./studyrag_pyq.db",
+    ):
+        self.store = HybridStudyStore(persist_dir=persist_dir)
+        self.pyq_db = PYQDatabase(db_path=pyq_db_path)
         self.similarity_threshold = similarity_threshold
 
     # --- OFFLINE INGESTION PIPELINE ---

@@ -44,7 +44,8 @@ class PYQDatabase:
                 year INTEGER,
                 question_text TEXT,
                 marks INTEGER,
-                syllabus_topic TEXT
+                syllabus_topic TEXT,
+                UNIQUE(year, question_text, syllabus_topic)
             )
         """)
         self.conn.commit()
@@ -62,6 +63,8 @@ class PYQDatabase:
             pass
 
     def extract_and_save_syllabus_topics(self, raw_syllabus_text: str) -> list[str]:
+        if not raw_syllabus_text or not raw_syllabus_text.strip():
+            return []
         prompt = (
             "Extract a clean, deduplicated list of distinct academic topics from this course syllabus.\n\n"
             f"{raw_syllabus_text[:15000]}"
@@ -74,10 +77,14 @@ class PYQDatabase:
                 response_schema=SyllabusTopicList,
             ),
         )
+        if not res or not res.text:
+            raise ValueError("Gemini returned an empty response while extracting syllabus topics.")
         parsed = SyllabusTopicList.model_validate_json(res.text)
         cur = self.conn.cursor()
         for t in parsed.topics:
-            cur.execute("INSERT OR IGNORE INTO syllabus_topics (topic) VALUES (?)", (t.strip(),))
+            cleaned = t.strip()
+            if cleaned:
+                cur.execute("INSERT OR IGNORE INTO syllabus_topics (topic) VALUES (?)", (cleaned,))
         self.conn.commit()
         return parsed.topics
 
@@ -87,6 +94,8 @@ class PYQDatabase:
         return [row[0] for row in cur.fetchall()]
 
     def parse_and_store_pyq(self, raw_pyq_text: str, default_year: int = 2025):
+        if not raw_pyq_text or not raw_pyq_text.strip():
+            return
         topics = self.get_all_topics()
         topic_list_str = "\n".join([f"- {t}" for t in topics]) if topics else "General"
 
@@ -121,11 +130,27 @@ Paper Text:
                     response_schema=PYQPaperExtraction,
                 ),
             )
+            if not res or not res.text:
+                continue
             extracted = PYQPaperExtraction.model_validate_json(res.text)
             for q in extracted.questions:
+                q_text = q.question_text.strip()
+                q_topic = q.syllabus_topic.strip()
+                if not q_text:
+                    continue
                 cur.execute(
-                    "INSERT INTO pyq_bank (year, question_text, marks, syllabus_topic) VALUES (?, ?, ?, ?)",
-                    (q.year, q.question_text, q.marks, q.syllabus_topic),
+                    """
+                    SELECT 1 FROM pyq_bank
+                    WHERE year = ? AND LOWER(TRIM(question_text)) = LOWER(?) AND LOWER(TRIM(syllabus_topic)) = LOWER(?)
+                    LIMIT 1
+                    """,
+                    (q.year, q_text, q_topic),
+                )
+                if cur.fetchone():
+                    continue
+                cur.execute(
+                    "INSERT OR IGNORE INTO pyq_bank (year, question_text, marks, syllabus_topic) VALUES (?, ?, ?, ?)",
+                    (q.year, q_text, q.marks, q_topic),
                 )
         self.conn.commit()
 
@@ -145,8 +170,8 @@ Paper Text:
     def get_questions_for_topic(self, topic: str) -> list[dict]:
         cur = self.conn.cursor()
         cur.execute(
-            "SELECT id, year, question_text, marks FROM pyq_bank WHERE syllabus_topic LIKE ? ORDER BY year DESC",
-            (f"%{topic}%",),
+            "SELECT id, year, question_text, marks FROM pyq_bank WHERE LOWER(TRIM(syllabus_topic)) = LOWER(TRIM(?)) ORDER BY year DESC",
+            (topic,),
         )
         return [
             {"id": r[0], "year": r[1], "question": r[2], "marks": r[3]}

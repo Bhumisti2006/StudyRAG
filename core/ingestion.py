@@ -2,7 +2,8 @@ import os
 import re
 import sqlite3
 from statistics import median
-import fitz  # PyMuPDF
+from typing import Callable
+import pymupdf
 from google.genai import types
 from pydantic import BaseModel
 from core.llm_utils import generate_with_retry
@@ -53,16 +54,23 @@ class LazyPageQueue:
         cur.execute("SELECT COUNT(*) FROM pending_ocr_pages")
         return cur.fetchone()[0]
 
-    def pop_next_batch(self, batch_size: int = 4) -> list[dict]:
+    def peek_next_batch(self, batch_size: int = 4) -> list[dict]:
         cur = self.conn.cursor()
         cur.execute(
             "SELECT id, source, pdf_path, page_num, doc_type FROM pending_ocr_pages ORDER BY id ASC LIMIT ?",
             (batch_size,),
         )
-        rows = [
+        return [
             {"id": r[0], "source": r[1], "pdf_path": r[2], "page_num": r[3], "doc_type": r[4]}
             for r in cur.fetchall()
         ]
+
+    def remove_page(self, page_id: int):
+        self.conn.execute("DELETE FROM pending_ocr_pages WHERE id = ?", (page_id,))
+        self.conn.commit()
+
+    def pop_next_batch(self, batch_size: int = 4) -> list[dict]:
+        rows = self.peek_next_batch(batch_size=batch_size)
         if rows:
             ids = [r["id"] for r in rows]
             placeholders = ",".join("?" for _ in ids)
@@ -84,7 +92,7 @@ class LazyPageQueue:
             pass
 
 
-def extract_structured_markdown_from_page(page: fitz.Page) -> str:
+def extract_structured_markdown_from_page(page: pymupdf.Page) -> str:
     page_dict = page.get_text("dict")
     blocks = page_dict.get("blocks", [])
 
@@ -206,7 +214,7 @@ def process_study_file(
         for idx, ch in enumerate(structure_aware_chunk(extracted_md)):
             records.append(
                 ChunkRecord(
-                    chunk_id=f"{filename}_p1_c{idx}",
+                    chunk_id=f"{doc_type}_{filename}_p1_c{idx}",
                     text=ch["text"],
                     doc_type=doc_type,
                     source=filename,
@@ -226,7 +234,7 @@ def process_study_file(
                 for w in re.findall(r"[a-zA-Z]{4,}", t)
             }
 
-        with fitz.open(stream=file_bytes, filetype="pdf") as doc:
+        with pymupdf.open(stream=file_bytes, filetype="pdf") as doc:
             for page_idx in range(len(doc)):
                 page = doc[page_idx]
                 page_num = page_idx + 1
@@ -241,7 +249,7 @@ def process_study_file(
                     for c_idx, ch in enumerate(structure_aware_chunk(structured_md)):
                         records.append(
                             ChunkRecord(
-                                chunk_id=f"{filename}_p{page_num}_c{c_idx}",
+                                chunk_id=f"{doc_type}_{filename}_p{page_num}_c{c_idx}",
                                 text=ch["text"],
                                 doc_type=doc_type,
                                 source=filename,
@@ -265,7 +273,7 @@ def process_study_file(
                         for c_idx, ch in enumerate(structure_aware_chunk(md_text)):
                             records.append(
                                 ChunkRecord(
-                                    chunk_id=f"{filename}_p{page_num}_c{c_idx}",
+                                    chunk_id=f"{doc_type}_{filename}_p{page_num}_c{c_idx}",
                                     text=ch["text"],
                                     doc_type=doc_type,
                                     source=filename,
@@ -276,9 +284,13 @@ def process_study_file(
     return records
 
 
-def process_pending_pages_batch(lazy_queue: LazyPageQueue, batch_size: int = 4) -> list[ChunkRecord]:
-    """OCRs the next small batch of deferred scanned pages from this session's isolated directory."""
-    batch = lazy_queue.pop_next_batch(batch_size=batch_size)
+def process_pending_pages_batch(
+    lazy_queue: LazyPageQueue,
+    batch_size: int = 4,
+    on_page_records: Callable[[list[ChunkRecord]], None] | None = None,
+) -> list[ChunkRecord]:
+    """OCRs the next small batch of deferred scanned pages safely (removing each page only after success)."""
+    batch = lazy_queue.peek_next_batch(batch_size=batch_size)
     if not batch:
         return []
 
@@ -288,29 +300,38 @@ def process_pending_pages_batch(lazy_queue: LazyPageQueue, batch_size: int = 4) 
     for item in batch:
         pdf_path = item["pdf_path"]
         if not pdf_path or not os.path.exists(pdf_path):
+            lazy_queue.remove_page(item["id"])
             continue
         if allowed_dir:
             try:
                 if os.path.commonpath([allowed_dir, os.path.abspath(pdf_path)]) != allowed_dir:
+                    lazy_queue.remove_page(item["id"])
                     continue
             except ValueError:
+                lazy_queue.remove_page(item["id"])
                 continue
 
-        with fitz.open(pdf_path) as doc:
+        with pymupdf.open(pdf_path) as doc:
             page_index = item["page_num"] - 1
             if not (0 <= page_index < len(doc)):
+                lazy_queue.remove_page(item["id"])
                 continue
             pix = doc[page_index].get_pixmap(dpi=110)
             md_text = transcribe_image_bytes(pix.tobytes("png"), mime_type="image/png")
-            for c_idx, ch in enumerate(structure_aware_chunk(md_text)):
-                records.append(
-                    ChunkRecord(
-                        chunk_id=f"{item['source']}_p{item['page_num']}_c{c_idx}",
-                        text=ch["text"],
-                        doc_type=item["doc_type"],
-                        source=item["source"],
-                        page=item["page_num"],
-                        section=ch["section"],
-                    )
-                )
+
+        page_records = [
+            ChunkRecord(
+                chunk_id=f"{item['doc_type']}_{item['source']}_p{item['page_num']}_c{c_idx}",
+                text=ch["text"],
+                doc_type=item["doc_type"],
+                source=item["source"],
+                page=item["page_num"],
+                section=ch["section"],
+            )
+            for c_idx, ch in enumerate(structure_aware_chunk(md_text))
+        ]
+        if on_page_records is not None and page_records:
+            on_page_records(page_records)
+        lazy_queue.remove_page(item["id"])
+        records.extend(page_records)
     return records
