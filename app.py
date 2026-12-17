@@ -10,7 +10,13 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import gc
+import os
+import shutil
+import tempfile
 import time
+import uuid
+
 import streamlit as st
 from google.genai.errors import ClientError, ServerError
 
@@ -29,12 +35,77 @@ SIMILARITY_THRESHOLD = 0.28
 st.set_page_config(page_title="StudyRAG", layout="wide")
 
 
-@st.cache_resource
-def get_services():
-    return HybridStudyStore(), PYQDatabase(), LazyPageQueue()
+def _release_session_chroma(store: HybridStudyStore | None):
+    """Stops only this session's unique ChromaDB instance without affecting other visitors."""
+    if store is None or not hasattr(store, "chroma"):
+        return
+    chroma_client = store.chroma
+    ident = getattr(chroma_client, "_identifier", None)
+
+    if hasattr(chroma_client, "close"):
+        try:
+            chroma_client.close()
+        except Exception:
+            pass
+
+    if hasattr(chroma_client, "_system"):
+        try:
+            chroma_client._system.stop()
+        except Exception:
+            pass
+
+    if ident:
+        try:
+            from chromadb.api.shared_system_client import SharedSystemClient
+
+            SharedSystemClient._identifier_to_system.pop(ident, None)
+            SharedSystemClient._identifier_to_refcount.pop(ident, None)
+        except Exception:
+            pass
 
 
-store, pyq_db, lazy_queue = get_services()
+def init_session_workspace():
+    """Creates a fresh, isolated temporary workspace solely for the current browser session."""
+    old_dir = st.session_state.get("session_dir")
+    _release_session_chroma(st.session_state.get("store"))
+
+    for key in ("pyq_db", "lazy_queue"):
+        obj = st.session_state.get(key)
+        if obj is not None and hasattr(obj, "close"):
+            obj.close()
+
+    st.session_state.store = None
+    st.session_state.pyq_db = None
+    st.session_state.lazy_queue = None
+    gc.collect()
+
+    if old_dir and os.path.exists(old_dir):
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+    session_dir = os.path.join(tempfile.gettempdir(), f"studyrag_{uuid.uuid4().hex}")
+    upload_dir = os.path.join(session_dir, "uploaded_pdfs")
+    os.makedirs(upload_dir, exist_ok=True)
+
+    chroma_dir = os.path.join(session_dir, "study_chroma_db")
+    pyq_db_path = os.path.join(session_dir, "studyrag_pyq.db")
+    lazy_db_path = os.path.join(session_dir, "lazy_ocr_queue.db")
+
+    st.session_state.session_dir = session_dir
+    st.session_state.upload_dir = upload_dir
+    st.session_state.store = HybridStudyStore(persist_dir=chroma_dir)
+    st.session_state.pyq_db = PYQDatabase(db_path=pyq_db_path)
+    st.session_state.lazy_queue = LazyPageQueue(db_path=lazy_db_path, upload_dir=upload_dir)
+    st.session_state.uploader_nonce = st.session_state.get("uploader_nonce", 0) + 1
+
+
+if "session_dir" not in st.session_state or "upload_dir" not in st.session_state:
+    init_session_workspace()
+
+store = st.session_state.store
+pyq_db = st.session_state.pyq_db
+lazy_queue = st.session_state.lazy_queue
+upload_dir = st.session_state.upload_dir
+nonce = st.session_state.uploader_nonce
 
 
 def _handle_api_error(err: Exception):
@@ -42,7 +113,7 @@ def _handle_api_error(err: Exception):
     if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
         st.error(
             "Gemini Free Tier quota limit reached (15 RPM or daily RPD limit). "
-            "Your indexed chunks and queued pages are safely saved locally—wait a minute or switch API keys and try again."
+            "Your indexed chunks and queued pages are saved in your current session—wait a minute or switch API keys and try again."
         )
     else:
         st.error(f"API error occurred: {msg}")
@@ -68,29 +139,35 @@ def retrieve_with_lazy_ocr(query_text: str, top_k: int = 3) -> tuple[list[dict],
 with st.sidebar:
     st.header("Course Workspace")
 
+    if st.session_state.pop("workspace_cleared", False):
+        st.success("Your private workspace has been cleared.")
+
     topics_count = len(pyq_db.get_all_topics())
     pyq_count = sum(r["frequency"] for r in pyq_db.get_topic_frequencies())
     notes_count = len(store.notes_docs)
     pending_pages = lazy_queue.get_pending_count()
 
     st.info(
-        f"**Saved in DB:** {notes_count} note chunks ({pending_pages} pages queued for lazy OCR) • "
+        f"**Saved in Session:** {notes_count} note chunks ({pending_pages} pages queued for lazy OCR) • "
         f"{topics_count} syllabus topics • {pyq_count} PYQs"
     )
 
     syllabus_file = st.file_uploader(
         "Official Syllabus (PDF / Image)",
         type=["pdf", "png", "jpg", "jpeg"],
+        key=f"syllabus_uploader_{nonce}",
     )
     notes_files = st.file_uploader(
         "Notes, Slides & Scans",
         type=["pdf", "png", "jpg", "jpeg"],
         accept_multiple_files=True,
+        key=f"notes_uploader_{nonce}",
     )
     pyq_files = st.file_uploader(
         "Past Exam Papers (PDF / Image)",
         type=["pdf", "png", "jpg", "jpeg"],
         accept_multiple_files=True,
+        key=f"pyq_uploader_{nonce}",
     )
     default_year = st.number_input(
         "Default Exam Year",
@@ -116,6 +193,7 @@ with st.sidebar:
                             syllabus_file.getvalue(),
                             syllabus_file.name,
                             doc_type="syllabus",
+                            upload_dir=upload_dir,
                         )
                         store.add_chunks(syl_chunks)
                         raw_syl = "\n\n".join(c.text for c in syl_chunks)
@@ -131,6 +209,7 @@ with st.sidebar:
                                 nf.name,
                                 doc_type="notes",
                                 lazy_queue=lazy_queue,
+                                upload_dir=upload_dir,
                             )
                             store.add_chunks(note_chunks)
                             st.write(f"Notes queued ({time.perf_counter() - t0:.1f}s)")
@@ -145,6 +224,7 @@ with st.sidebar:
                                 pf.name,
                                 doc_type="pyq_temp",
                                 course_keywords=course_topics,
+                                upload_dir=upload_dir,
                             )
                             raw_pyq = "\n\n".join(c.text for c in pyq_chunks)
                             pyq_db.parse_and_store_pyq(raw_pyq, default_year=int(default_year))
@@ -159,10 +239,8 @@ with st.sidebar:
                 _handle_api_error(e)
 
     if st.button("Clear Workspace", use_container_width=True):
-        store.clear_all()
-        pyq_db.reset()
-        lazy_queue.clear()
-        st.warning("All indexes and queued pages cleared.")
+        init_session_workspace()
+        st.session_state.workspace_cleared = True
         st.rerun()
 
 
@@ -180,6 +258,7 @@ with tab_study:
         user_query = st.text_input(
             "Ask RAG (Strictly Grounded in Your Notes)",
             placeholder="e.g., State and prove Euler's formula for a connected planar graph",
+            key=f"query_input_{nonce}",
         )
 
     if user_query:
