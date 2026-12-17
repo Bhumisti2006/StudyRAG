@@ -50,9 +50,12 @@ def _get_workspace_registry():
 
 
 def _release_workspace_handles(ws: dict | None):
-    """Stops only this workspace's ChromaDB and SQLite handles without affecting other visitors."""
+    """Stops only this workspace's background worker, ChromaDB, and SQLite handles without affecting other visitors."""
     if not ws:
         return
+    pyq_job = ws.get("pyq_job")
+    if pyq_job and pyq_job.get("cancel_event"):
+        pyq_job["cancel_event"].set()
     _release_session_chroma(ws.get("store"))
     for key in ("pyq_db", "lazy_queue"):
         obj = ws.get(key)
@@ -176,6 +179,19 @@ def _get_or_create_workspace(ws_id: str) -> dict:
         "pyq_db": PYQDatabase(db_path=pyq_db_path),
         "lazy_queue": LazyPageQueue(db_path=lazy_db_path, upload_dir=upload_dir),
         "answer_cache": OrderedDict(),
+        "pyq_job": {
+            "lock": threading.Lock(),
+            "queue": [],
+            "running": False,
+            "cancel_event": threading.Event(),
+            "status": "idle",
+            "message": "",
+            "files_total": 0,
+            "files_done": 0,
+            "questions_added": 0,
+            "error": None,
+            "needs_full_rerun": False,
+        },
         "last_access": time.time(),
     }
 
@@ -225,6 +241,118 @@ def clear_current_workspace():
     st.session_state.workspace_nonce = st.session_state.get("workspace_nonce", 0) + 1
 
 
+def _run_pyq_worker(ws: dict):
+    """Background per-workspace worker that triages and extracts queued PYQ files without blocking the UI."""
+    job = ws["pyq_job"]
+    cancel_event: threading.Event = job["cancel_event"]
+    ws_pyq_db: PYQDatabase = ws["pyq_db"]
+
+    while not cancel_event.is_set():
+        with job["lock"]:
+            if not job["queue"]:
+                job["running"] = False
+                if job["error"]:
+                    job["status"] = "error"
+                elif job["files_done"] > 0:
+                    job["status"] = "done"
+                    job["message"] = (
+                        f"Extracted {job['questions_added']} new question(s) from "
+                        f"{job['files_done']} past paper(s)."
+                    )
+                else:
+                    job["status"] = "idle"
+                job["needs_full_rerun"] = True
+                return
+            file_bytes, filename, exam_year = job["queue"].pop(0)
+            job["status"] = "running"
+            job["message"] = f"Starting `{filename}`..."
+
+        def _on_progress(msg: str):
+            with job["lock"]:
+                job["message"] = msg
+
+        try:
+            added = ws_pyq_db.extract_pyqs_from_file(
+                file_bytes,
+                filename,
+                default_year=exam_year,
+                enable_triage=True,
+                progress_cb=_on_progress,
+                cancel_event=cancel_event,
+            )
+            try:
+                os.utime(ws["session_dir"], None)
+            except OSError:
+                pass
+            with job["lock"]:
+                job["files_done"] += 1
+                job["questions_added"] += added
+        except Exception as err:
+            err_msg = str(err)
+            if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+                friendly = (
+                    "Gemini Free Tier quota reached during background PYQ extraction. "
+                    "Already-extracted questions are saved—wait a minute and re-upload remaining papers."
+                )
+            else:
+                friendly = f"PYQ extraction error on `{filename}`: {err_msg}"
+            with job["lock"]:
+                job["error"] = friendly
+                job["message"] = friendly
+                job["queue"].clear()
+
+
+def _enqueue_pyq_files(ws: dict, items: list[tuple[bytes, str, int]]):
+    """Queues uploaded PYQ files immediately (< 0.05s) and launches a background worker thread."""
+    if not items:
+        return
+    job = ws["pyq_job"]
+    should_start = False
+    with job["lock"]:
+        if not job["running"]:
+            job["files_total"] = 0
+            job["files_done"] = 0
+            job["questions_added"] = 0
+            job["error"] = None
+            job["needs_full_rerun"] = False
+            job["running"] = True
+            should_start = True
+        job["queue"].extend(items)
+        job["files_total"] += len(items)
+        job["status"] = "queued" if should_start else "running"
+        job["message"] = f"Queued {len(items)} past paper file(s) for background extraction..."
+
+    if should_start:
+        t = threading.Thread(target=_run_pyq_worker, args=(ws,), daemon=True)
+        t.start()
+
+
+def _get_pyq_job_snapshot(ws: dict) -> dict:
+    job = ws.get("pyq_job")
+    if not job:
+        return {
+            "running": False,
+            "status": "idle",
+            "message": "",
+            "files_total": 0,
+            "files_done": 0,
+            "questions_added": 0,
+            "error": None,
+            "needs_full_rerun": False,
+        }
+    with job["lock"]:
+        return {
+            "running": job["running"],
+            "status": job["status"],
+            "message": job["message"],
+            "files_total": job["files_total"],
+            "files_done": job["files_done"],
+            "questions_added": job["questions_added"],
+            "error": job["error"],
+            "needs_full_rerun": job["needs_full_rerun"],
+        }
+
+
 workspace_id = _resolve_workspace_id()
 st.session_state.workspace_id = workspace_id
 workspace = _get_or_create_workspace(workspace_id)
@@ -236,6 +364,7 @@ pyq_db = workspace["pyq_db"]
 lazy_queue = workspace["lazy_queue"]
 upload_dir = workspace["upload_dir"]
 answer_cache = workspace["answer_cache"]
+pyq_job = workspace["pyq_job"]
 nonce = st.session_state.get("uploader_nonce", 0)
 workspace_nonce = st.session_state.get("workspace_nonce", 0)
 
@@ -283,6 +412,32 @@ def retrieve_with_lazy_ocr(query_text: str, top_k: int = 3) -> tuple[list[dict],
     return chunks, best_sim
 
 
+def _render_workspace_counts():
+    topics_count = len(pyq_db.get_all_topics())
+    pyq_count = sum(r["frequency"] for r in pyq_db.get_topic_frequencies())
+    notes_count = len(store.notes_docs)
+    pending_pages = lazy_queue.get_pending_count()
+    st.info(
+        f"**Saved in Session:** {notes_count} note chunks ({pending_pages} pages queued for lazy OCR) • "
+        f"{topics_count} syllabus topics • {pyq_count} PYQs"
+    )
+
+
+@st.fragment(run_every=3)
+def _poll_pyq_background_status():
+    _render_workspace_counts()
+    snap = _get_pyq_job_snapshot(workspace)
+    if snap["running"]:
+        st.caption(
+            f"⏳ **Extracting PYQs in background ({snap['files_done']}/{snap['files_total']}):** "
+            f"{snap['message']}"
+        )
+    elif snap["needs_full_rerun"]:
+        with pyq_job["lock"]:
+            pyq_job["needs_full_rerun"] = False
+        st.rerun()
+
+
 # --- SIDEBAR: WORKSPACE INGESTION ---
 with st.sidebar:
     st.header("Course Workspace")
@@ -290,15 +445,15 @@ with st.sidebar:
     if st.session_state.pop("workspace_cleared", False):
         st.success("Your private workspace has been cleared.")
 
-    topics_count = len(pyq_db.get_all_topics())
-    pyq_count = sum(r["frequency"] for r in pyq_db.get_topic_frequencies())
-    notes_count = len(store.notes_docs)
-    pending_pages = lazy_queue.get_pending_count()
-
-    st.info(
-        f"**Saved in Session:** {notes_count} note chunks ({pending_pages} pages queued for lazy OCR) • "
-        f"{topics_count} syllabus topics • {pyq_count} PYQs"
-    )
+    job_snap = _get_pyq_job_snapshot(workspace)
+    if job_snap["running"] or job_snap["needs_full_rerun"]:
+        _poll_pyq_background_status()
+    else:
+        _render_workspace_counts()
+        if job_snap["status"] == "done" and job_snap["message"]:
+            st.success(job_snap["message"])
+        elif job_snap["status"] == "error" and job_snap["error"]:
+            st.error(job_snap["error"])
 
     syllabus_file = st.file_uploader(
         "Official Syllabus (PDF / Image)",
@@ -364,18 +519,14 @@ with st.sidebar:
                             st.write(f"Notes queued ({time.perf_counter() - t0:.1f}s)")
 
                     if pyq_files:
-                        for pf in pyq_files:
-                            t0 = time.perf_counter()
-                            st.write(f"Extracting PYQs: `{pf.name}`...")
-                            added = pyq_db.extract_pyqs_from_file(
-                                pf.getvalue(),
-                                pf.name,
-                                default_year=int(default_year),
-                                progress_cb=st.write,
-                            )
-                            st.write(
-                                f"PYQs extracted: {added} new question(s) ({time.perf_counter() - t0:.1f}s)"
-                            )
+                        pyq_items = [
+                            (pf.getvalue(), pf.name, int(default_year))
+                            for pf in pyq_files
+                        ]
+                        _enqueue_pyq_files(workspace, pyq_items)
+                        st.write(
+                            f"Queued {len(pyq_items)} past paper(s) for background extraction — you can start asking questions right away!"
+                        )
 
                     status.update(
                         label=f"Workspace indexed in {time.perf_counter() - t_start:.1f}s!",
@@ -576,9 +727,17 @@ with tab_study:
 with tab_pyq:
     st.caption("TOPIC FREQUENCY BREAKDOWN")
     freq_rows = pyq_db.get_topic_frequencies()
+    pyq_snap_tab = _get_pyq_job_snapshot(workspace)
+
+    if pyq_snap_tab["running"]:
+        st.info(
+            f"⏳ **Extracting PYQs in background ({pyq_snap_tab['files_done']}/{pyq_snap_tab['files_total']}):** "
+            f"{pyq_snap_tab['message']} — this tab will refresh automatically when done."
+        )
 
     if not freq_rows:
-        st.info("No past year questions indexed yet. Upload PYQ papers in the sidebar and click Index Workspace.")
+        if not pyq_snap_tab["running"]:
+            st.info("No past year questions indexed yet. Upload PYQ papers in the sidebar and click Index Workspace.")
     else:
         st.dataframe(freq_rows, width="stretch", hide_index=True)
         st.divider()

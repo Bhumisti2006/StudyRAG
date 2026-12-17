@@ -2,6 +2,7 @@ from functools import lru_cache
 import os
 import re
 import sqlite3
+import threading
 from typing import Callable
 from core.llm_utils import generate_with_retry
 
@@ -22,7 +23,11 @@ def _get_schemas():
     class PYQPaperExtraction(BaseModel):
         questions: list[ParsedQuestion]
 
-    return SyllabusTopicList, PYQPaperExtraction
+    class RelevantPageSelection(BaseModel):
+        relevant_pages: list[int]
+        skipped_unrelated_pages: list[int] = []
+
+    return SyllabusTopicList, PYQPaperExtraction, RelevantPageSelection
 
 
 class PYQDatabase:
@@ -31,47 +36,55 @@ class PYQDatabase:
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
         self.db_path = db_path
+        self._lock = threading.RLock()
+        self._closed = False
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self._init_tables()
 
     def _init_tables(self):
-        cur = self.conn.cursor()
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS syllabus_topics (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                topic TEXT UNIQUE
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS pyq_bank (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                year INTEGER,
-                question_text TEXT,
-                marks INTEGER,
-                syllabus_topic TEXT,
-                UNIQUE(year, question_text, syllabus_topic)
-            )
-        """)
-        self.conn.commit()
+        with self._lock:
+            cur = self.conn.cursor()
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS syllabus_topics (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    topic TEXT UNIQUE
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS pyq_bank (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    year INTEGER,
+                    question_text TEXT,
+                    marks INTEGER,
+                    syllabus_topic TEXT,
+                    UNIQUE(year, question_text, syllabus_topic)
+                )
+            """)
+            self.conn.commit()
 
     def reset(self):
-        cur = self.conn.cursor()
-        cur.execute("DELETE FROM syllabus_topics")
-        cur.execute("DELETE FROM pyq_bank")
-        self.conn.commit()
+        with self._lock:
+            if self._closed:
+                return
+            cur = self.conn.cursor()
+            cur.execute("DELETE FROM syllabus_topics")
+            cur.execute("DELETE FROM pyq_bank")
+            self.conn.commit()
 
     def close(self):
-        try:
-            self.conn.close()
-        except Exception:
-            pass
+        with self._lock:
+            self._closed = True
+            try:
+                self.conn.close()
+            except Exception:
+                pass
 
     def extract_and_save_syllabus_topics(self, raw_syllabus_text: str) -> list[str]:
         if not raw_syllabus_text or not raw_syllabus_text.strip():
             return []
         from google.genai import types
 
-        SyllabusTopicList, _ = _get_schemas()
+        SyllabusTopicList, _, _ = _get_schemas()
         prompt = (
             "Extract a clean, deduplicated list of distinct academic topics from this course syllabus.\n\n"
             f"{raw_syllabus_text[:15000]}"
@@ -87,18 +100,24 @@ class PYQDatabase:
         if not res or not res.text:
             raise ValueError("Gemini returned an empty response while extracting syllabus topics.")
         parsed = SyllabusTopicList.model_validate_json(res.text)
-        cur = self.conn.cursor()
-        for t in parsed.topics:
-            cleaned = t.strip()
-            if cleaned:
-                cur.execute("INSERT OR IGNORE INTO syllabus_topics (topic) VALUES (?)", (cleaned,))
-        self.conn.commit()
+        with self._lock:
+            if self._closed:
+                return parsed.topics
+            cur = self.conn.cursor()
+            for t in parsed.topics:
+                cleaned = t.strip()
+                if cleaned:
+                    cur.execute("INSERT OR IGNORE INTO syllabus_topics (topic) VALUES (?)", (cleaned,))
+            self.conn.commit()
         return parsed.topics
 
     def get_all_topics(self) -> list[str]:
-        cur = self.conn.cursor()
-        cur.execute("SELECT topic FROM syllabus_topics ORDER BY id ASC")
-        return [row[0] for row in cur.fetchall()]
+        with self._lock:
+            if self._closed:
+                return []
+            cur = self.conn.cursor()
+            cur.execute("SELECT topic FROM syllabus_topics ORDER BY id ASC")
+            return [row[0] for row in cur.fetchall()]
 
     def _build_pyq_prompt(self, topic_list_str: str, default_year: int, text_body: str | None = None) -> str:
         header = (
@@ -118,38 +137,150 @@ class PYQDatabase:
         return header
 
     def _insert_questions(self, questions) -> int:
-        cur = self.conn.cursor()
-        inserted = 0
-        for q in questions:
-            q_text = q.question_text.strip()
-            q_topic = q.syllabus_topic.strip()
-            if not q_text:
-                continue
-            cur.execute(
-                """
-                SELECT 1 FROM pyq_bank
-                WHERE year = ? AND LOWER(TRIM(question_text)) = LOWER(?) AND LOWER(TRIM(syllabus_topic)) = LOWER(?)
-                LIMIT 1
-                """,
-                (q.year, q_text, q_topic),
+        with self._lock:
+            if self._closed:
+                return 0
+            cur = self.conn.cursor()
+            inserted = 0
+            for q in questions:
+                q_text = q.question_text.strip()
+                q_topic = q.syllabus_topic.strip()
+                if not q_text:
+                    continue
+                cur.execute(
+                    """
+                    SELECT 1 FROM pyq_bank
+                    WHERE year = ? AND LOWER(TRIM(question_text)) = LOWER(?) AND LOWER(TRIM(syllabus_topic)) = LOWER(?)
+                    LIMIT 1
+                    """,
+                    (q.year, q_text, q_topic),
+                )
+                if cur.fetchone():
+                    continue
+                cur.execute(
+                    "INSERT OR IGNORE INTO pyq_bank (year, question_text, marks, syllabus_topic) VALUES (?, ?, ?, ?)",
+                    (q.year, q_text, q.marks, q_topic),
+                )
+                if cur.rowcount > 0:
+                    inserted += 1
+            self.conn.commit()
+            return inserted
+
+    def _triage_scanned_pages(
+        self,
+        doc,
+        scanned_indices: list[int],
+        topic_list_str: str,
+        filename: str,
+        progress_cb: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> list[int]:
+        """
+        Stage 1 (Contact-Sheet Triage):
+        Renders scanned pages into compact 4x4 labeled JPEG contact sheets (16 pages/sheet)
+        and asks Gemini in 1 fast call which page numbers belong to the course syllabus.
+        Falls back safely to all scanned_indices if triage fails or thumbnails are unreadable.
+        """
+        import pymupdf
+        from google.genai import types
+
+        if cancel_event and cancel_event.is_set():
+            return []
+
+        _, _, RelevantPageSelection = _get_schemas()
+        cols, rows = 4, 4
+        per_sheet = cols * rows
+        tile_w, tile_h = 260, 350
+
+        if progress_cb:
+            progress_cb(
+                f"Triaging {len(scanned_indices)} scanned pages in `{filename}` via thumbnail sheets..."
             )
-            if cur.fetchone():
-                continue
-            cur.execute(
-                "INSERT OR IGNORE INTO pyq_bank (year, question_text, marks, syllabus_topic) VALUES (?, ?, ?, ?)",
-                (q.year, q_text, q.marks, q_topic),
+
+        sheet_parts = []
+        for start in range(0, len(scanned_indices), per_sheet):
+            if cancel_event and cancel_event.is_set():
+                return []
+            group = scanned_indices[start : start + per_sheet]
+            sdoc = pymupdf.open()
+            try:
+                sp = sdoc.new_page(width=cols * tile_w, height=rows * tile_h)
+                for k, p_idx in enumerate(group):
+                    r, c = divmod(k, cols)
+                    sp.draw_rect(
+                        pymupdf.Rect(c * tile_w, r * tile_h, (c + 1) * tile_w, r * tile_h + 22),
+                        fill=(0, 0, 0),
+                    )
+                    sp.insert_text(
+                        (c * tile_w + 8, r * tile_h + 16),
+                        f"PAGE {p_idx + 1}",
+                        fontsize=14,
+                        color=(1, 1, 0),
+                    )
+                    tile_rect = pymupdf.Rect(
+                        c * tile_w + 4,
+                        r * tile_h + 24,
+                        (c + 1) * tile_w - 4,
+                        (r + 1) * tile_h - 4,
+                    )
+                    sp.show_pdf_page(tile_rect, doc, p_idx)
+                jpg_bytes = sp.get_pixmap(dpi=72).tobytes("jpeg", jpg_quality=72)
+                sheet_parts.append(types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"))
+            finally:
+                sdoc.close()
+
+        prompt = (
+            "These contact-sheet images show thumbnails of pages from a Past Year Question Paper booklet. "
+            "Each tile has a yellow label `PAGE N` at the top.\n\n"
+            f"Course Syllabus Topics:\n{topic_list_str}\n\n"
+            "Return `relevant_pages`: the integer page numbers (N) that contain exam questions belonging to "
+            "this course's syllabus topics.\n"
+            "Return `skipped_unrelated_pages`: page numbers that are clearly cover pages, blank pages, "
+            "or exams for unrelated subjects.\n"
+            "Rules:\n"
+            "- If a page clearly belongs to an unrelated subject or is blank/instructions-only, exclude it.\n"
+            "- If a page looks relevant OR is ambiguous/hard to read at thumbnail resolution, INCLUDE it in `relevant_pages` so no exam questions are missed."
+        )
+
+        try:
+            res = generate_with_retry(
+                contents=[*sheet_parts, prompt],
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                    response_schema=RelevantPageSelection,
+                ),
             )
-            if cur.rowcount > 0:
-                inserted += 1
-        self.conn.commit()
-        return inserted
+            if not res or not res.text:
+                return scanned_indices
+            parsed = RelevantPageSelection.model_validate_json(res.text)
+            valid_1based = {p + 1 for p in scanned_indices}
+            selected = sorted({p - 1 for p in parsed.relevant_pages if p in valid_1based})
+            skipped = [p for p in parsed.skipped_unrelated_pages if p in valid_1based]
+
+            if selected:
+                if progress_cb:
+                    progress_cb(
+                        f"Triage kept {len(selected)}/{len(scanned_indices)} relevant page(s) from `{filename}`."
+                    )
+                return selected
+            if skipped:
+                if progress_cb:
+                    progress_cb(
+                        f"Triage found no pages matching your syllabus in `{filename}` (skipped {len(skipped)} unrelated page(s))."
+                    )
+                return []
+            # Neither relevant nor explicitly skipped -> uncertain, fall back to full extraction
+            return scanned_indices
+        except Exception:
+            return scanned_indices
 
     def parse_and_store_pyq(self, raw_pyq_text: str, default_year: int = 2025) -> int:
         if not raw_pyq_text or not raw_pyq_text.strip():
             return 0
         from google.genai import types
 
-        _, PYQPaperExtraction = _get_schemas()
+        _, PYQPaperExtraction, _ = _get_schemas()
         topics = self.get_all_topics()
         topic_list_str = "\n".join([f"- {t}" for t in topics]) if topics else "General"
 
@@ -182,18 +313,24 @@ class PYQDatabase:
         filename: str,
         default_year: int = 2025,
         pages_per_batch: int = 12,
+        enable_triage: bool = True,
         progress_cb: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> int:
         """
-        Single-pass PYQ extractor:
-        - Embedded-text PDF pages are extracted locally with PyMuPDF + keyword-filtered, then parsed in text chunks.
-        - Scanned PDF pages are sliced into compact multi-page sub-PDF batches (12 pages/call) and sent
-          directly to Gemini Vision -> PYQPaperExtraction JSON (1 pass instead of 1 OCR call per page + parse).
-        - Image uploads are parsed in 1 direct Vision -> JSON call.
+        2-Stage Fast PYQ Extractor:
+        - Embedded-text PDF pages: extracted locally via PyMuPDF + keyword-filtered, then parsed in text chunks.
+        - Large scanned PDFs (> pages_per_batch pages with syllabus topics):
+          Stage 1 sends compact 4x4 thumbnail contact sheets (1 call) to skip unrelated subjects/blank pages.
+          Stage 2 slices ONLY relevant pages into compact sub-PDFs (12 pages/call) for direct Vision -> JSON extraction.
+        - Small scanned PDFs & image uploads: direct single-pass Vision -> JSON extraction.
         """
+        if cancel_event and cancel_event.is_set():
+            return 0
+
         from google.genai import types
 
-        _, PYQPaperExtraction = _get_schemas()
+        _, PYQPaperExtraction, _ = _get_schemas()
         ext = os.path.splitext(filename)[1].lower()
         topics = self.get_all_topics()
         topic_list_str = "\n".join([f"- {t}" for t in topics]) if topics else "General"
@@ -209,7 +346,7 @@ class PYQDatabase:
                     response_schema=PYQPaperExtraction,
                 ),
             )
-            if not res or not res.text:
+            if not res or not res.text or (cancel_event and cancel_event.is_set()):
                 return 0
             extracted = PYQPaperExtraction.model_validate_json(res.text)
             return self._insert_questions(extracted.questions)
@@ -233,6 +370,8 @@ class PYQDatabase:
         with pymupdf.open(stream=file_bytes, filetype="pdf") as doc:
             total_pages = len(doc)
             for page_idx in range(total_pages):
+                if cancel_event and cancel_event.is_set():
+                    return total_inserted
                 structured_md = extract_structured_markdown_from_page(doc[page_idx])
                 if len(structured_md) >= 60:
                     if topic_words:
@@ -254,16 +393,32 @@ class PYQDatabase:
                 )
 
             if scanned_indices:
+                target_indices = scanned_indices
+                if enable_triage and topics and len(scanned_indices) > pages_per_batch:
+                    target_indices = self._triage_scanned_pages(
+                        doc=doc,
+                        scanned_indices=scanned_indices,
+                        topic_list_str=topic_list_str,
+                        filename=filename,
+                        progress_cb=progress_cb,
+                        cancel_event=cancel_event,
+                    )
+
+                if not target_indices:
+                    return total_inserted
+
                 batches = [
-                    scanned_indices[i : i + pages_per_batch]
-                    for i in range(0, len(scanned_indices), pages_per_batch)
+                    target_indices[i : i + pages_per_batch]
+                    for i in range(0, len(target_indices), pages_per_batch)
                 ]
                 prompt = self._build_pyq_prompt(topic_list_str, default_year)
 
                 for b_idx, batch_pages in enumerate(batches, 1):
+                    if cancel_event and cancel_event.is_set():
+                        return total_inserted
                     if progress_cb:
                         progress_cb(
-                            f"Extracting scanned PYQs from `{filename}` — "
+                            f"Extracting PYQs from `{filename}` — "
                             f"batch {b_idx}/{len(batches)} (pages {batch_pages[0] + 1}–{batch_pages[-1] + 1} of {total_pages})..."
                         )
 
@@ -289,7 +444,6 @@ class PYQDatabase:
                             prompt,
                         ]
                     else:
-                        # Fallback for unusually large uncompressed scans: compact 90-DPI JPEGs
                         parts = [
                             types.Part.from_bytes(
                                 data=doc[p_idx].get_pixmap(dpi=90).tobytes("jpeg", jpg_quality=70),
@@ -307,7 +461,7 @@ class PYQDatabase:
                             response_schema=PYQPaperExtraction,
                         ),
                     )
-                    if not res or not res.text:
+                    if not res or not res.text or (cancel_event and cancel_event.is_set()):
                         continue
                     extracted = PYQPaperExtraction.model_validate_json(res.text)
                     total_inserted += self._insert_questions(extracted.questions)
@@ -315,28 +469,34 @@ class PYQDatabase:
         return total_inserted
 
     def get_topic_frequencies(self) -> list[dict]:
-        cur = self.conn.cursor()
-        cur.execute("""
-            SELECT syllabus_topic, COUNT(*) as freq, GROUP_CONCAT(DISTINCT year) as years
-            FROM pyq_bank
-            GROUP BY syllabus_topic
-            ORDER BY freq DESC
-        """)
-        return [
-            {"topic": row[0], "frequency": row[1], "years": row[2]}
-            for row in cur.fetchall()
-        ]
+        with self._lock:
+            if self._closed:
+                return []
+            cur = self.conn.cursor()
+            cur.execute("""
+                SELECT syllabus_topic, COUNT(*) as freq, GROUP_CONCAT(DISTINCT year) as years
+                FROM pyq_bank
+                GROUP BY syllabus_topic
+                ORDER BY freq DESC
+            """)
+            return [
+                {"topic": row[0], "frequency": row[1], "years": row[2]}
+                for row in cur.fetchall()
+            ]
 
     def get_questions_for_topic(self, topic: str) -> list[dict]:
-        cur = self.conn.cursor()
-        cur.execute(
-            "SELECT id, year, question_text, marks FROM pyq_bank WHERE LOWER(TRIM(syllabus_topic)) = LOWER(TRIM(?)) ORDER BY year DESC",
-            (topic,),
-        )
-        return [
-            {"id": r[0], "year": r[1], "question": r[2], "marks": r[3]}
-            for r in cur.fetchall()
-        ]
+        with self._lock:
+            if self._closed:
+                return []
+            cur = self.conn.cursor()
+            cur.execute(
+                "SELECT id, year, question_text, marks FROM pyq_bank WHERE LOWER(TRIM(syllabus_topic)) = LOWER(TRIM(?)) ORDER BY year DESC",
+                (topic,),
+            )
+            return [
+                {"id": r[0], "year": r[1], "question": r[2], "marks": r[3]}
+                for r in cur.fetchall()
+            ]
 
     def search_pyqs_around_topic(self, query: str, matched_syllabus_topic: str = "", limit: int = 8) -> dict:
         """
@@ -418,17 +578,21 @@ class PYQDatabase:
             WHERE {where_clause}
             ORDER BY relevance_score DESC, year DESC, marks DESC
         """
-        cur.execute(sql, score_params + params)
-        rows = [
-            {
-                "id": r[0],
-                "year": r[1],
-                "marks": r[2],
-                "topic": r[3],
-                "question": r[4],
-            }
-            for r in cur.fetchall()
-        ]
+        with self._lock:
+            if self._closed:
+                return {"count": 0, "years": [], "total_marks": 0, "questions": []}
+            cur = self.conn.cursor()
+            cur.execute(sql, score_params + params)
+            rows = [
+                {
+                    "id": r[0],
+                    "year": r[1],
+                    "marks": r[2],
+                    "topic": r[3],
+                    "question": r[4],
+                }
+                for r in cur.fetchall()
+            ]
 
         years = sorted({str(r["year"]) for r in rows if r.get("year")}, reverse=True)
         total_marks = sum(int(r["marks"] or 0) for r in rows)
