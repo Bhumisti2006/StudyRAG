@@ -25,7 +25,7 @@ import streamlit as st
 from core.ingestion import (
     process_study_file,
     LazyPageQueue,
-    process_pending_pages_batch,
+    triage_and_ocr_relevant_pages,
 )
 from core.vector_store import HybridStudyStore
 from core.pyq_analyzer import PYQDatabase
@@ -395,19 +395,26 @@ def _handle_api_error(err: Exception):
 
 
 def retrieve_with_lazy_ocr(query_text: str, top_k: int = 3) -> tuple[list[dict], float]:
-    """Searches ChromaDB first; if coverage is missing and scanned pages are queued, OCRs batches on demand."""
+    """
+    Searches ChromaDB first. If coverage is missing and scanned pages are queued,
+    uses 1-call contact-sheet triage + 1-call batched OCR to index ONLY the relevant pages
+    (never looping blindly through 30+ irrelevant handwritten pages).
+    """
     chunks, best_sim = store.hybrid_search_notes(query_text, top_k=top_k)
 
-    while (not chunks or best_sim < SIMILARITY_THRESHOLD) and lazy_queue.get_pending_count() > 0:
+    pending = lazy_queue.get_pending_count()
+    if (not chunks or best_sim < SIMILARITY_THRESHOLD) and pending > 0:
         with st.spinner(
-            f"Indexing handwritten pages on demand ({lazy_queue.get_pending_count()} pages remaining)..."
+            f"Scanning {pending} queued note page(s) to find relevant sections..."
         ):
-            process_pending_pages_batch(
+            new_records, found = triage_and_ocr_relevant_pages(
                 lazy_queue,
-                batch_size=4,
+                query_text=query_text,
+                max_pages=4,
                 on_page_records=store.add_chunks,
             )
-            chunks, best_sim = store.hybrid_search_notes(query_text, top_k=top_k)
+            if found and new_records:
+                chunks, best_sim = store.hybrid_search_notes(query_text, top_k=top_k)
 
     return chunks, best_sim
 
