@@ -3,3 +3,5 @@ venv/
 __pycache__/
 *.pyc
 eval_results.md
+study_chroma_db/
+studyrag_pyq.db
