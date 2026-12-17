@@ -1,3 +1,4 @@
+import os
 import re
 import sqlite3
 from google.genai import types
@@ -22,6 +23,10 @@ class PYQPaperExtraction(BaseModel):
 
 class PYQDatabase:
     def __init__(self, db_path: str = "./studyrag_pyq.db"):
+        db_dir = os.path.dirname(db_path)
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
+        self.db_path = db_path
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self._init_tables()
 
@@ -49,6 +54,12 @@ class PYQDatabase:
         cur.execute("DELETE FROM syllabus_topics")
         cur.execute("DELETE FROM pyq_bank")
         self.conn.commit()
+
+    def close(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
 
     def extract_and_save_syllabus_topics(self, raw_syllabus_text: str) -> list[str]:
         prompt = (
