@@ -340,47 +340,85 @@ class PYQDatabase:
 
     def search_pyqs_around_topic(self, query: str, matched_syllabus_topic: str = "", limit: int = 8) -> dict:
         """
-        Finds past exam questions in pyq_bank matching either the matched syllabus topic
-        OR keywords from the user's query, returning frequency stats + matching questions.
+        Finds past exam questions in pyq_bank matching keywords from the user's query
+        (prioritized first so long syllabus headers never truncate query terms)
+        and/or the matched syllabus topic, returning frequency stats + matching questions.
         """
         cur = self.conn.cursor()
 
-        stopwords = {
+        base_stopwords = {
             "what", "explain", "prove", "state", "define", "with", "from",
             "that", "this", "have", "between", "using", "show", "find", "give",
-            "graph", "graphs", "theorem", "number"
+            "graph", "graphs", "theorem", "number", "about", "write", "short",
+            "note", "notes", "describe", "discuss", "difference", "differentiate",
+            "method", "problem", "question", "example", "examples", "properties",
         }
-        tokens = [
-            w.lower() for w in re.findall(r"[a-zA-Z0-9]+", f"{matched_syllabus_topic} {query}")
-            if len(w) > 3 and w.lower() not in stopwords
+        generic_terms = {"algorithm", "algorithms", "formula", "theory", "concept", "concepts"}
+
+        raw_query_tokens = [
+            w.lower()
+            for w in re.findall(r"[a-zA-Z0-9]+", query or "")
+            if len(w) > 3 and w.lower() not in base_stopwords
         ]
-        keywords = list(dict.fromkeys(tokens))[:6]
+        # Prefer specific query terms (e.g. "kruskal") over generic terms (e.g. "algorithm")
+        specific_query_tokens = [w for w in raw_query_tokens if w not in generic_terms]
+        query_keywords = list(dict.fromkeys(specific_query_tokens or raw_query_tokens))[:6]
+
+        # Only use matched_syllabus_topic if it looks like a real syllabus topic (not a long PDF header)
+        clean_topic = (matched_syllabus_topic or "").strip()
+        if clean_topic.lower() in ("none", "course syllabus", "general") or len(clean_topic) > 65:
+            clean_topic = ""
+
+        # Check if clean_topic matches any known topic in pyq_bank / syllabus_topics
+        topic_keywords: list[str] = []
+        if clean_topic:
+            topic_keywords = list(
+                dict.fromkeys(
+                    w.lower()
+                    for w in re.findall(r"[a-zA-Z0-9]+", clean_topic)
+                    if len(w) > 3 and w.lower() not in base_stopwords and w.lower() not in generic_terms
+                )
+            )[:4]
 
         conditions = []
         params = []
+        score_parts = []
+        score_params = []
 
-        if matched_syllabus_topic:
-            conditions.append("LOWER(syllabus_topic) LIKE ?")
-            params.append(f"%{matched_syllabus_topic.lower()}%")
-
-        for kw in keywords:
+        for kw in query_keywords:
             conditions.append("(LOWER(question_text) LIKE ? OR LOWER(syllabus_topic) LIKE ?)")
             params.extend([f"%{kw}%", f"%{kw}%"])
+            score_parts.append("(CASE WHEN LOWER(question_text) LIKE ? THEN 3 WHEN LOWER(syllabus_topic) LIKE ? THEN 2 ELSE 0 END)")
+            score_params.extend([f"%{kw}%", f"%{kw}%"])
+
+        if clean_topic:
+            conditions.append("LOWER(syllabus_topic) LIKE ?")
+            params.append(f"%{clean_topic.lower()}%")
+            score_parts.append("(CASE WHEN LOWER(syllabus_topic) LIKE ? THEN 2 ELSE 0 END)")
+            score_params.append(f"%{clean_topic.lower()}%")
+
+        # Only broaden to topic keywords if query itself had no specific keywords
+        if not query_keywords:
+            for kw in topic_keywords:
+                conditions.append("(LOWER(question_text) LIKE ? OR LOWER(syllabus_topic) LIKE ?)")
+                params.extend([f"%{kw}%", f"%{kw}%"])
+                score_parts.append("(CASE WHEN LOWER(syllabus_topic) LIKE ? OR LOWER(question_text) LIKE ? THEN 1 ELSE 0 END)")
+                score_params.extend([f"%{kw}%", f"%{kw}%"])
 
         if not conditions:
             return {"count": 0, "years": [], "total_marks": 0, "questions": []}
 
         where_clause = " OR ".join(conditions)
-        priority_param = f"%{matched_syllabus_topic.lower()}%" if matched_syllabus_topic else "%"
+        relevance_expr = " + ".join(score_parts) if score_parts else "0"
 
         sql = f"""
             SELECT id, year, marks, syllabus_topic, question_text,
-                   CASE WHEN LOWER(syllabus_topic) LIKE ? THEN 1 ELSE 0 END AS topic_priority
+                   ({relevance_expr}) AS relevance_score
             FROM pyq_bank
             WHERE {where_clause}
-            ORDER BY topic_priority DESC, year DESC, marks DESC
+            ORDER BY relevance_score DESC, year DESC, marks DESC
         """
-        cur.execute(sql, [priority_param] + params)
+        cur.execute(sql, score_params + params)
         rows = [
             {
                 "id": r[0],

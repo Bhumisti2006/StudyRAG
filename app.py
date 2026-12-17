@@ -430,12 +430,89 @@ with tab_study:
             gate = check_syllabus_boundary(user_query, store)
             gate_sec = time.perf_counter() - t_gate
 
+            # Always search PYQ bank (fast local SQLite) so exam questions appear even if missing from notes
+            pyq_hits = pyq_db.search_pyqs_around_topic(
+                query=user_query,
+                matched_syllabus_topic=gate.matched_topic if gate.in_syllabus else "",
+                limit=6,
+            )
+            in_course = gate.in_syllabus or pyq_hits["count"] > 0
+            effective_topic = (
+                gate.matched_topic
+                if gate.in_syllabus
+                else (pyq_hits["questions"][0]["topic"] if pyq_hits["questions"] else user_query)
+            )
+
+            # Render right panel FIRST so past exam questions appear immediately even if lazy OCR/RAG fails or notes lack coverage
+            with col_right:
+                st.caption("EXAM FREQUENCY & PAST QUESTIONS")
+
+                if not in_course:
+                    st.info("Past paper lookup skipped because the query is outside your syllabus.")
+                elif pyq_hits["count"] == 0:
+                    st.info(
+                        f"No past questions recorded around **{effective_topic or user_query}**."
+                    )
+                else:
+                    if not gate.in_syllabus:
+                        st.caption("Matched directly from your uploaded Past Papers.")
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("Times Asked", f"{pyq_hits['count']}x")
+                    m2.metric("Total Marks", pyq_hits["total_marks"])
+                    m3.metric(
+                        "Years",
+                        ", ".join(pyq_hits["years"]) if pyq_hits["years"] else "N/A",
+                    )
+
+                    st.divider()
+
+                    for idx, q_item in enumerate(pyq_hits["questions"], 1):
+                        with st.container(border=True):
+                            st.markdown(
+                                f"**{q_item['year']} — {q_item['marks']} Marks** "
+                                f"*(Topic: {q_item['topic']})*"
+                            )
+                            st.write(q_item["question"])
+
+                            if st.button(
+                                f"Draft {q_item['marks']}-Mark Answer",
+                                key=f"side_pyq_{q_item['id']}_{idx}",
+                            ):
+                                try:
+                                    q_chunks, q_sim = retrieve_with_lazy_ocr(
+                                        q_item["question"], top_k=3
+                                    )
+                                    matched_chunks = (
+                                        q_chunks if (q_chunks and q_sim >= SIMILARITY_THRESHOLD) else []
+                                    )
+                                    with st.spinner(
+                                        f"Drafting {q_item['marks']}-mark exam answer with Gemini..."
+                                    ):
+                                        model_ans = generate_marks_model_answer(
+                                            question=q_item["question"],
+                                            marks=q_item["marks"],
+                                            chunks=matched_chunks,
+                                        )
+                                    mode_label = (
+                                        "Notes + Gemini Exam Synthesis"
+                                        if matched_chunks
+                                        else "Gemini LLM Exam Synthesis (No matching note chunks)"
+                                    )
+                                    st.caption(f"Mode: **{mode_label}**")
+                                    st.markdown(model_ans)
+                                except Exception as e:
+                                    if _is_handled_error(e):
+                                        _handle_api_error(e)
+                                    else:
+                                        raise
+
             with col_left:
-                if not gate.in_syllabus:
+                if not in_course:
                     st.error(f"Out of Syllabus: {gate.reason}")
                     st.caption(f"Stage latency — Guardrail: {gate_sec:.2f}s")
                 else:
-                    st.caption(f"Syllabus match: **{gate.matched_topic}** • Mode: **Strict Note-Grounded RAG**")
+                    match_source = "Syllabus match" if gate.in_syllabus else "Past Paper topic match"
+                    st.caption(f"{match_source}: **{effective_topic}** • Mode: **Strict Note-Grounded RAG**")
                     t_ret = time.perf_counter()
                     chunks, best_sim = retrieve_with_lazy_ocr(user_query, top_k=3)
                     ret_sec = time.perf_counter() - t_ret
@@ -445,6 +522,11 @@ with tab_study:
                         st.warning(
                             f"Insufficient detail in the uploaded notes to answer this completely (top similarity: {best_sim:.2f})."
                         )
+                        if pyq_hits["count"] > 0:
+                            st.info(
+                                f"Found **{pyq_hits['count']} matching past exam question(s)** in the panel on the right — "
+                                "click **Draft Answer** there to generate a full exam-ready model answer."
+                            )
                     else:
                         t_gen = time.perf_counter()
                         answer_slot = st.empty()
@@ -479,67 +561,6 @@ with tab_study:
                                 st.text(c["text"])
                                 if idx < len(chunks):
                                     st.divider()
-
-            with col_right:
-                st.caption("EXAM FREQUENCY & PAST QUESTIONS")
-
-                if not gate.in_syllabus:
-                    st.info("Past paper lookup skipped because the query is outside your syllabus.")
-                else:
-                    pyq_hits = pyq_db.search_pyqs_around_topic(
-                        query=user_query,
-                        matched_syllabus_topic=gate.matched_topic,
-                        limit=6,
-                    )
-
-                    if pyq_hits["count"] == 0:
-                        st.info(
-                            f"No past questions recorded around **{gate.matched_topic or user_query}**."
-                        )
-                    else:
-                        m1, m2, m3 = st.columns(3)
-                        m1.metric("Times Asked", f"{pyq_hits['count']}x")
-                        m2.metric("Total Marks", pyq_hits["total_marks"])
-                        m3.metric(
-                            "Years",
-                            ", ".join(pyq_hits["years"]) if pyq_hits["years"] else "N/A",
-                        )
-
-                        st.divider()
-
-                        for idx, q_item in enumerate(pyq_hits["questions"], 1):
-                            with st.container(border=True):
-                                st.markdown(
-                                    f"**{q_item['year']} — {q_item['marks']} Marks** "
-                                    f"*(Topic: {q_item['topic']})*"
-                                )
-                                st.write(q_item["question"])
-
-                                if st.button(
-                                    f"Draft {q_item['marks']}-Mark Answer",
-                                    key=f"side_pyq_{q_item['id']}_{idx}",
-                                ):
-                                    q_chunks, q_sim = retrieve_with_lazy_ocr(
-                                        q_item["question"], top_k=3
-                                    )
-                                    matched_chunks = (
-                                        q_chunks if (q_chunks and q_sim >= SIMILARITY_THRESHOLD) else []
-                                    )
-                                    with st.spinner(
-                                        f"Drafting {q_item['marks']}-mark exam answer with Gemini..."
-                                    ):
-                                        model_ans = generate_marks_model_answer(
-                                            question=q_item["question"],
-                                            marks=q_item["marks"],
-                                            chunks=matched_chunks,
-                                        )
-                                    mode_label = (
-                                        "Notes + Gemini Exam Synthesis"
-                                        if matched_chunks
-                                        else "Gemini LLM Exam Synthesis (No matching note chunks)"
-                                    )
-                                    st.caption(f"Mode: **{mode_label}**")
-                                    st.markdown(model_ans)
         except Exception as e:
             if _is_handled_error(e):
                 _handle_api_error(e)
