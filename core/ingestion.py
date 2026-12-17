@@ -8,7 +8,6 @@ from pydantic import BaseModel
 from core.llm_utils import generate_with_retry
 
 UPLOAD_DIR = "./uploaded_pdfs"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
 class ChunkRecord(BaseModel):
@@ -21,9 +20,14 @@ class ChunkRecord(BaseModel):
 
 
 class LazyPageQueue:
-    """Tracks scanned/handwritten pages saved on disk waiting for on-demand Vision OCR."""
+    """Tracks scanned/handwritten pages saved inside a session directory waiting for Vision OCR."""
 
-    def __init__(self, db_path: str = "./studyrag_pyq.db"):
+    def __init__(self, db_path: str = "./studyrag_pyq.db", upload_dir: str | None = None):
+        db_dir = os.path.dirname(db_path)
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
+        self.db_path = db_path
+        self.upload_dir = upload_dir
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS pending_ocr_pages (
@@ -60,14 +64,24 @@ class LazyPageQueue:
             for r in cur.fetchall()
         ]
         if rows:
-            ids = [str(r["id"]) for r in rows]
-            self.conn.execute(f"DELETE FROM pending_ocr_pages WHERE id IN ({','.join(ids)})")
+            ids = [r["id"] for r in rows]
+            placeholders = ",".join("?" for _ in ids)
+            self.conn.execute(
+                f"DELETE FROM pending_ocr_pages WHERE id IN ({placeholders})",
+                ids,
+            )
             self.conn.commit()
         return rows
 
     def clear(self):
         self.conn.execute("DELETE FROM pending_ocr_pages")
         self.conn.commit()
+
+    def close(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
 
 
 def extract_structured_markdown_from_page(page: fitz.Page) -> str:
@@ -181,6 +195,7 @@ def process_study_file(
     doc_type: str = "notes",
     lazy_queue: LazyPageQueue | None = None,
     course_keywords: list[str] | None = None,
+    upload_dir: str | None = None,
 ) -> list[ChunkRecord]:
     ext = os.path.splitext(filename)[1].lower()
     records: list[ChunkRecord] = []
@@ -202,11 +217,7 @@ def process_study_file(
         return records
 
     if ext == ".pdf":
-        saved_path = os.path.join(UPLOAD_DIR, filename)
-        with open(saved_path, "wb") as f:
-            f.write(file_bytes)
-
-        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        saved_path: str | None = None
         topic_words: set[str] = set()
         if doc_type == "pyq_temp" and course_keywords:
             topic_words = {
@@ -215,35 +226,19 @@ def process_study_file(
                 for w in re.findall(r"[a-zA-Z]{4,}", t)
             }
 
-        for page_idx in range(len(doc)):
-            page = doc[page_idx]
-            page_num = page_idx + 1
-            structured_md = extract_structured_markdown_from_page(page)
+        with fitz.open(stream=file_bytes, filetype="pdf") as doc:
+            for page_idx in range(len(doc)):
+                page = doc[page_idx]
+                page_num = page_idx + 1
+                structured_md = extract_structured_markdown_from_page(page)
 
-            if len(structured_md) >= 60:
-                if topic_words:
-                    page_lower = structured_md.lower()
-                    if not any(w in page_lower for w in topic_words):
-                        continue
+                if len(structured_md) >= 60:
+                    if topic_words:
+                        page_lower = structured_md.lower()
+                        if not any(w in page_lower for w in topic_words):
+                            continue
 
-                for c_idx, ch in enumerate(structure_aware_chunk(structured_md)):
-                    records.append(
-                        ChunkRecord(
-                            chunk_id=f"{filename}_p{page_num}_c{c_idx}",
-                            text=ch["text"],
-                            doc_type=doc_type,
-                            source=filename,
-                            page=page_num,
-                            section=ch["section"],
-                        )
-                    )
-            else:
-                if lazy_queue is not None and doc_type == "notes":
-                    lazy_queue.add_page(filename, saved_path, page_num, doc_type)
-                else:
-                    pix = page.get_pixmap(dpi=110)
-                    md_text = transcribe_image_bytes(pix.tobytes("png"), mime_type="image/png")
-                    for c_idx, ch in enumerate(structure_aware_chunk(md_text)):
+                    for c_idx, ch in enumerate(structure_aware_chunk(structured_md)):
                         records.append(
                             ChunkRecord(
                                 chunk_id=f"{filename}_p{page_num}_c{c_idx}",
@@ -254,32 +249,68 @@ def process_study_file(
                                 section=ch["section"],
                             )
                         )
+                else:
+                    if lazy_queue is not None and doc_type == "notes":
+                        if saved_path is None:
+                            target_dir = upload_dir or lazy_queue.upload_dir or UPLOAD_DIR
+                            os.makedirs(target_dir, exist_ok=True)
+                            safe_name = os.path.basename(filename.replace("\\", "/")) or "document.pdf"
+                            saved_path = os.path.join(target_dir, safe_name)
+                            with open(saved_path, "wb") as f:
+                                f.write(file_bytes)
+                        lazy_queue.add_page(filename, saved_path, page_num, doc_type)
+                    else:
+                        pix = page.get_pixmap(dpi=110)
+                        md_text = transcribe_image_bytes(pix.tobytes("png"), mime_type="image/png")
+                        for c_idx, ch in enumerate(structure_aware_chunk(md_text)):
+                            records.append(
+                                ChunkRecord(
+                                    chunk_id=f"{filename}_p{page_num}_c{c_idx}",
+                                    text=ch["text"],
+                                    doc_type=doc_type,
+                                    source=filename,
+                                    page=page_num,
+                                    section=ch["section"],
+                                )
+                            )
     return records
 
 
 def process_pending_pages_batch(lazy_queue: LazyPageQueue, batch_size: int = 4) -> list[ChunkRecord]:
-    """OCRs the next small batch of deferred scanned pages respecting Free Tier rate limits."""
+    """OCRs the next small batch of deferred scanned pages from this session's isolated directory."""
     batch = lazy_queue.pop_next_batch(batch_size=batch_size)
     if not batch:
         return []
 
     records: list[ChunkRecord] = []
+    allowed_dir = os.path.abspath(lazy_queue.upload_dir) if lazy_queue.upload_dir else None
+
     for item in batch:
-        if not os.path.exists(item["pdf_path"]):
+        pdf_path = item["pdf_path"]
+        if not pdf_path or not os.path.exists(pdf_path):
             continue
-        doc = fitz.open(item["pdf_path"])
-        page = doc[item["page_num"] - 1]
-        pix = page.get_pixmap(dpi=110)
-        md_text = transcribe_image_bytes(pix.tobytes("png"), mime_type="image/png")
-        for c_idx, ch in enumerate(structure_aware_chunk(md_text)):
-            records.append(
-                ChunkRecord(
-                    chunk_id=f"{item['source']}_p{item['page_num']}_c{c_idx}",
-                    text=ch["text"],
-                    doc_type=item["doc_type"],
-                    source=item["source"],
-                    page=item["page_num"],
-                    section=ch["section"],
+        if allowed_dir:
+            try:
+                if os.path.commonpath([allowed_dir, os.path.abspath(pdf_path)]) != allowed_dir:
+                    continue
+            except ValueError:
+                continue
+
+        with fitz.open(pdf_path) as doc:
+            page_index = item["page_num"] - 1
+            if not (0 <= page_index < len(doc)):
+                continue
+            pix = doc[page_index].get_pixmap(dpi=110)
+            md_text = transcribe_image_bytes(pix.tobytes("png"), mime_type="image/png")
+            for c_idx, ch in enumerate(structure_aware_chunk(md_text)):
+                records.append(
+                    ChunkRecord(
+                        chunk_id=f"{item['source']}_p{item['page_num']}_c{c_idx}",
+                        text=ch["text"],
+                        doc_type=item["doc_type"],
+                        source=item["source"],
+                        page=item["page_num"],
+                        section=ch["section"],
+                    )
                 )
-            )
     return records

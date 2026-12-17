@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-import inspect
+import gc
 import os
 import shutil
 import tempfile
@@ -35,72 +35,76 @@ SIMILARITY_THRESHOLD = 0.28
 st.set_page_config(page_title="StudyRAG", layout="wide")
 
 
-def _init_with_path(cls, target_path: str):
-    """Instantiate a storage class with a session-specific path regardless of parameter name."""
-    sig = inspect.signature(cls.__init__)
-    for preferred in (
-        "persist_dir",
-        "persist_directory",
-        "db_path",
-        "chroma_dir",
-        "chroma_path",
-        "sqlite_path",
-        "db_file",
-        "path",
-        "storage_dir",
-    ):
-        if preferred in sig.parameters:
-            return cls(**{preferred: target_path})
+def _release_session_chroma(store: HybridStudyStore | None):
+    """Stops only this session's unique ChromaDB instance without affecting other visitors."""
+    if store is None or not hasattr(store, "chroma"):
+        return
+    chroma_client = store.chroma
+    ident = getattr(chroma_client, "_identifier", None)
 
-    positional_params = [
-        p
-        for name, p in sig.parameters.items()
-        if name != "self"
-        and p.kind
-        in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        )
-    ]
-    if positional_params:
-        return cls(**{positional_params[0].name: target_path})
+    if hasattr(chroma_client, "close"):
+        try:
+            chroma_client.close()
+        except Exception:
+            pass
 
-    raise RuntimeError(
-        f"{cls.__name__}.__init__() does not accept a custom path argument. "
-        "Add a path parameter (e.g., persist_dir or db_path) to enable per-user session isolation."
-    )
+    if hasattr(chroma_client, "_system"):
+        try:
+            chroma_client._system.stop()
+        except Exception:
+            pass
+
+    if ident:
+        try:
+            from chromadb.api.shared_system_client import SharedSystemClient
+
+            SharedSystemClient._identifier_to_system.pop(ident, None)
+            SharedSystemClient._identifier_to_refcount.pop(ident, None)
+        except Exception:
+            pass
 
 
 def init_session_workspace():
-    """Create a fresh, isolated temporary workspace for the current browser session."""
+    """Creates a fresh, isolated temporary workspace solely for the current browser session."""
     old_dir = st.session_state.get("session_dir")
+    _release_session_chroma(st.session_state.get("store"))
+
+    for key in ("pyq_db", "lazy_queue"):
+        obj = st.session_state.get(key)
+        if obj is not None and hasattr(obj, "close"):
+            obj.close()
+
     st.session_state.store = None
     st.session_state.pyq_db = None
     st.session_state.lazy_queue = None
+    gc.collect()
 
     if old_dir and os.path.exists(old_dir):
         shutil.rmtree(old_dir, ignore_errors=True)
 
     session_dir = os.path.join(tempfile.gettempdir(), f"studyrag_{uuid.uuid4().hex}")
-    os.makedirs(session_dir, exist_ok=True)
+    upload_dir = os.path.join(session_dir, "uploaded_pdfs")
+    os.makedirs(upload_dir, exist_ok=True)
 
     chroma_dir = os.path.join(session_dir, "study_chroma_db")
     pyq_db_path = os.path.join(session_dir, "studyrag_pyq.db")
     lazy_db_path = os.path.join(session_dir, "lazy_ocr_queue.db")
 
     st.session_state.session_dir = session_dir
-    st.session_state.store = _init_with_path(HybridStudyStore, chroma_dir)
-    st.session_state.pyq_db = _init_with_path(PYQDatabase, pyq_db_path)
-    st.session_state.lazy_queue = _init_with_path(LazyPageQueue, lazy_db_path)
+    st.session_state.upload_dir = upload_dir
+    st.session_state.store = HybridStudyStore(persist_dir=chroma_dir)
+    st.session_state.pyq_db = PYQDatabase(db_path=pyq_db_path)
+    st.session_state.lazy_queue = LazyPageQueue(db_path=lazy_db_path, upload_dir=upload_dir)
     st.session_state.uploader_nonce = st.session_state.get("uploader_nonce", 0) + 1
 
 
-if "session_dir" not in st.session_state:
+if "session_dir" not in st.session_state or "upload_dir" not in st.session_state:
     init_session_workspace()
 
 store = st.session_state.store
 pyq_db = st.session_state.pyq_db
 lazy_queue = st.session_state.lazy_queue
+upload_dir = st.session_state.upload_dir
 nonce = st.session_state.uploader_nonce
 
 
@@ -189,6 +193,7 @@ with st.sidebar:
                             syllabus_file.getvalue(),
                             syllabus_file.name,
                             doc_type="syllabus",
+                            upload_dir=upload_dir,
                         )
                         store.add_chunks(syl_chunks)
                         raw_syl = "\n\n".join(c.text for c in syl_chunks)
@@ -204,6 +209,7 @@ with st.sidebar:
                                 nf.name,
                                 doc_type="notes",
                                 lazy_queue=lazy_queue,
+                                upload_dir=upload_dir,
                             )
                             store.add_chunks(note_chunks)
                             st.write(f"Notes queued ({time.perf_counter() - t0:.1f}s)")
@@ -218,6 +224,7 @@ with st.sidebar:
                                 pf.name,
                                 doc_type="pyq_temp",
                                 course_keywords=course_topics,
+                                upload_dir=upload_dir,
                             )
                             raw_pyq = "\n\n".join(c.text for c in pyq_chunks)
                             pyq_db.parse_and_store_pyq(raw_pyq, default_year=int(default_year))
@@ -251,6 +258,7 @@ with tab_study:
         user_query = st.text_input(
             "Ask RAG (Strictly Grounded in Your Notes)",
             placeholder="e.g., State and prove Euler's formula for a connected planar graph",
+            key=f"query_input_{nonce}",
         )
 
     if user_query:
