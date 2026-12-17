@@ -13,15 +13,14 @@ load_dotenv()
 from collections import OrderedDict
 import gc
 import os
+import re
+import secrets
 import shutil
 import tempfile
 import threading
 import time
-import uuid
 
 import streamlit as st
-from google.genai.errors import ClientError, ServerError
-from pydantic import ValidationError
 
 from core.ingestion import (
     process_study_file,
@@ -29,40 +28,54 @@ from core.ingestion import (
     process_pending_pages_batch,
 )
 from core.vector_store import HybridStudyStore
-from core.guardrails import check_syllabus_boundary
 from core.pyq_analyzer import PYQDatabase
-from core.generator import (
-    generate_grounded_answer_stream,
-    generate_marks_model_answer,
-    validate_and_fix_citations,
-)
 
 SIMILARITY_THRESHOLD = 0.28
-_CLEANUP_LOCK = threading.Lock()
-_LAST_CLEANUP_TS = 0.0
+_WS_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+_MAX_ACTIVE_WORKSPACES = 40
 _CLEANUP_INTERVAL_SEC = 1800.0
 _STALE_WORKSPACE_AGE_SEC = 12 * 3600.0
 
 st.set_page_config(page_title="StudyRAG", layout="wide")
 
 
-def _cleanup_stale_workspaces(exclude_dir: str | None = None):
+@st.cache_resource
+def _get_workspace_registry():
+    """Holds per-token isolated workspace handles keyed by unguessable 128-bit workspace IDs."""
+    return {
+        "workspaces": OrderedDict(),
+        "lock": threading.Lock(),
+        "last_cleanup": 0.0,
+    }
+
+
+def _release_workspace_handles(ws: dict | None):
+    """Stops only this workspace's ChromaDB and SQLite handles without affecting other visitors."""
+    if not ws:
+        return
+    _release_session_chroma(ws.get("store"))
+    for key in ("pyq_db", "lazy_queue"):
+        obj = ws.get(key)
+        if obj is not None and hasattr(obj, "close"):
+            obj.close()
+
+
+def _cleanup_stale_workspaces(active_dirs: set[str]):
     """Prunes abandoned studyrag_* temp directories older than 12 hours (throttled to every 30 min)."""
-    global _LAST_CLEANUP_TS
+    reg = _get_workspace_registry()
     now = time.time()
-    with _CLEANUP_LOCK:
-        if now - _LAST_CLEANUP_TS < _CLEANUP_INTERVAL_SEC:
+    with reg["lock"]:
+        if now - reg["last_cleanup"] < _CLEANUP_INTERVAL_SEC:
             return
-        _LAST_CLEANUP_TS = now
+        reg["last_cleanup"] = now
 
     tmp_root = tempfile.gettempdir()
-    exclude_abs = os.path.abspath(exclude_dir) if exclude_dir else None
     try:
         for entry in os.scandir(tmp_root):
             if not entry.is_dir() or not entry.name.startswith("studyrag_"):
                 continue
             entry_abs = os.path.abspath(entry.path)
-            if exclude_abs and entry_abs == exclude_abs:
+            if entry_abs in active_dirs:
                 continue
             try:
                 if now - entry.stat().st_mtime > _STALE_WORKSPACE_AGE_SEC:
@@ -75,7 +88,7 @@ def _cleanup_stale_workspaces(exclude_dir: str | None = None):
 
 def _release_session_chroma(store: HybridStudyStore | None):
     """Stops only this session's unique ChromaDB instance without affecting other visitors."""
-    if store is None or not hasattr(store, "chroma"):
+    if store is None or getattr(store, "chroma", None) is None:
         return
     chroma_client = store.chroma
     ident = getattr(chroma_client, "_identifier", None)
@@ -83,14 +96,18 @@ def _release_session_chroma(store: HybridStudyStore | None):
     if hasattr(chroma_client, "close"):
         try:
             chroma_client.close()
+            store.chroma = None
+            store.collection = None
+            return
         except Exception:
             pass
 
-    if hasattr(chroma_client, "_system"):
-        try:
-            chroma_client._system.stop()
-        except Exception:
-            pass
+    try:
+        system = getattr(chroma_client, "_system", None)
+        if system is not None:
+            system.stop()
+    except Exception:
+        pass
 
     if ident:
         try:
@@ -101,57 +118,136 @@ def _release_session_chroma(store: HybridStudyStore | None):
         except Exception:
             pass
 
+    store.chroma = None
+    store.collection = None
 
-def init_session_workspace():
-    """Creates a fresh, isolated temporary workspace solely for the current browser session."""
-    old_dir = st.session_state.get("session_dir")
-    _release_session_chroma(st.session_state.get("store"))
 
-    for key in ("pyq_db", "lazy_queue"):
-        obj = st.session_state.get(key)
-        if obj is not None and hasattr(obj, "close"):
-            obj.close()
+def _resolve_workspace_id() -> str:
+    """Returns a validated per-user workspace ID from URL query params or creates a new 128-bit token."""
+    raw = st.query_params.get("ws")
+    if isinstance(raw, list):
+        raw = raw[0] if raw else None
+    if isinstance(raw, str) and _WS_ID_PATTERN.match(raw):
+        return raw
 
-    st.session_state.store = None
-    st.session_state.pyq_db = None
-    st.session_state.lazy_queue = None
-    gc.collect()
+    ws_id = st.session_state.get("workspace_id")
+    if isinstance(ws_id, str) and _WS_ID_PATTERN.match(ws_id):
+        st.query_params["ws"] = ws_id
+        return ws_id
 
-    if old_dir and os.path.exists(old_dir):
-        shutil.rmtree(old_dir, ignore_errors=True)
+    ws_id = secrets.token_urlsafe(16)
+    st.query_params["ws"] = ws_id
+    return ws_id
 
-    session_dir = os.path.join(tempfile.gettempdir(), f"studyrag_{uuid.uuid4().hex}")
+
+def _get_or_create_workspace(ws_id: str) -> dict:
+    """Reuses this user's private workspace across refreshes without sharing state with other users."""
+    reg = _get_workspace_registry()
+    workspaces: OrderedDict = reg["workspaces"]
+
+    with reg["lock"]:
+        if ws_id in workspaces:
+            ws = workspaces[ws_id]
+            workspaces.move_to_end(ws_id)
+            ws["last_access"] = time.time()
+            try:
+                os.utime(ws["session_dir"], None)
+            except OSError:
+                pass
+            return ws
+
+    session_dir = os.path.join(tempfile.gettempdir(), f"studyrag_{ws_id}")
     upload_dir = os.path.join(session_dir, "uploaded_pdfs")
     os.makedirs(upload_dir, exist_ok=True)
+    try:
+        os.utime(session_dir, None)
+    except OSError:
+        pass
 
     chroma_dir = os.path.join(session_dir, "study_chroma_db")
     pyq_db_path = os.path.join(session_dir, "studyrag_pyq.db")
     lazy_db_path = os.path.join(session_dir, "lazy_ocr_queue.db")
 
-    st.session_state.session_dir = session_dir
-    st.session_state.upload_dir = upload_dir
-    st.session_state.store = HybridStudyStore(persist_dir=chroma_dir)
-    st.session_state.pyq_db = PYQDatabase(db_path=pyq_db_path)
-    st.session_state.lazy_queue = LazyPageQueue(db_path=lazy_db_path, upload_dir=upload_dir)
-    st.session_state.answer_cache = OrderedDict()
+    ws = {
+        "ws_id": ws_id,
+        "session_dir": session_dir,
+        "upload_dir": upload_dir,
+        "store": HybridStudyStore(persist_dir=chroma_dir),
+        "pyq_db": PYQDatabase(db_path=pyq_db_path),
+        "lazy_queue": LazyPageQueue(db_path=lazy_db_path, upload_dir=upload_dir),
+        "answer_cache": OrderedDict(),
+        "last_access": time.time(),
+    }
+
+    evicted: list[dict] = []
+    with reg["lock"]:
+        if ws_id in workspaces:
+            _release_workspace_handles(ws)
+            ws = workspaces[ws_id]
+            workspaces.move_to_end(ws_id)
+            return ws
+        workspaces[ws_id] = ws
+        workspaces.move_to_end(ws_id)
+        while len(workspaces) > _MAX_ACTIVE_WORKSPACES:
+            _, old_ws = workspaces.popitem(last=False)
+            evicted.append(old_ws)
+        active_dirs = {os.path.abspath(item["session_dir"]) for item in workspaces.values()}
+
+    for old_ws in evicted:
+        _release_workspace_handles(old_ws)
+
+    _cleanup_stale_workspaces(active_dirs)
+    return ws
+
+
+def clear_current_workspace():
+    """Destroys ONLY this user's private workspace and rotates to a fresh unguessable workspace token."""
+    reg = _get_workspace_registry()
+    workspaces: OrderedDict = reg["workspaces"]
+    old_ws_id = st.session_state.get("workspace_id")
+    old_ws = None
+
+    if old_ws_id:
+        with reg["lock"]:
+            old_ws = workspaces.pop(old_ws_id, None)
+
+    old_dir = (old_ws or {}).get("session_dir") or st.session_state.get("session_dir")
+    _release_workspace_handles(old_ws)
+    gc.collect()
+
+    if old_dir and os.path.exists(old_dir):
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+    new_ws_id = secrets.token_urlsafe(16)
+    st.query_params["ws"] = new_ws_id
+    st.session_state.workspace_id = new_ws_id
     st.session_state.uploader_nonce = st.session_state.get("uploader_nonce", 0) + 1
     st.session_state.workspace_nonce = st.session_state.get("workspace_nonce", 0) + 1
-    _cleanup_stale_workspaces(exclude_dir=session_dir)
 
 
-if "session_dir" not in st.session_state or "upload_dir" not in st.session_state:
-    init_session_workspace()
+workspace_id = _resolve_workspace_id()
+st.session_state.workspace_id = workspace_id
+workspace = _get_or_create_workspace(workspace_id)
 
-if "answer_cache" not in st.session_state:
-    st.session_state.answer_cache = OrderedDict()
-
-store = st.session_state.store
-pyq_db = st.session_state.pyq_db
-lazy_queue = st.session_state.lazy_queue
-upload_dir = st.session_state.upload_dir
-answer_cache = st.session_state.answer_cache
-nonce = st.session_state.uploader_nonce
+st.session_state.session_dir = workspace["session_dir"]
+st.session_state.upload_dir = workspace["upload_dir"]
+store = workspace["store"]
+pyq_db = workspace["pyq_db"]
+lazy_queue = workspace["lazy_queue"]
+upload_dir = workspace["upload_dir"]
+answer_cache = workspace["answer_cache"]
+nonce = st.session_state.get("uploader_nonce", 0)
 workspace_nonce = st.session_state.get("workspace_nonce", 0)
+
+
+def _is_handled_error(err: Exception) -> bool:
+    return type(err).__name__ in (
+        "ClientError",
+        "ServerError",
+        "APIError",
+        "ValidationError",
+        "FileDataError",
+    ) or isinstance(err, (ValueError, RuntimeError))
 
 
 def _handle_api_error(err: Exception):
@@ -159,11 +255,11 @@ def _handle_api_error(err: Exception):
     if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
         st.error(
             "Gemini Free Tier quota limit reached (15 RPM or daily RPD limit). "
-            "Your indexed chunks and queued pages are saved in your current session—wait a minute or switch API keys and try again."
+            "Your indexed chunks and queued pages are saved in your workspace—wait a minute or switch API keys and try again."
         )
     elif "GEMINI_API_KEY" in msg:
         st.error(msg)
-    elif isinstance(err, ValidationError):
+    elif type(err).__name__ == "ValidationError":
         st.error("Received an unexpected structured response from Gemini. Please try again.")
     else:
         st.error(f"An error occurred: {msg}")
@@ -290,13 +386,21 @@ with st.sidebar:
                     )
                 st.session_state.uploader_nonce = st.session_state.get("uploader_nonce", 0) + 1
                 st.rerun()
-            except (ClientError, ServerError, ValidationError, ValueError, RuntimeError) as e:
-                _handle_api_error(e)
+            except Exception as e:
+                if _is_handled_error(e):
+                    _handle_api_error(e)
+                else:
+                    raise
 
     if st.button("Clear Workspace", width="stretch"):
-        init_session_workspace()
+        clear_current_workspace()
         st.session_state.workspace_cleared = True
         st.rerun()
+
+    st.caption(
+        "Your private workspace persists across refreshes via your unique page URL. "
+        "Share the base URL (without `?ws=...`) if others need their own workspace."
+    )
 
 
 # --- MAIN HEADER ---
@@ -318,6 +422,13 @@ with tab_study:
 
     if user_query:
         try:
+            from core.guardrails import check_syllabus_boundary
+            from core.generator import (
+                generate_grounded_answer_stream,
+                generate_marks_model_answer,
+                validate_and_fix_citations,
+            )
+
             t_gate = time.perf_counter()
             gate = check_syllabus_boundary(user_query, store)
             gate_sec = time.perf_counter() - t_gate
@@ -432,8 +543,11 @@ with tab_study:
                                     )
                                     st.caption(f"Mode: **{mode_label}**")
                                     st.markdown(model_ans)
-        except (ClientError, ServerError, ValidationError, ValueError, RuntimeError) as e:
-            _handle_api_error(e)
+        except Exception as e:
+            if _is_handled_error(e):
+                _handle_api_error(e)
+            else:
+                raise
     else:
         with col_right:
             st.caption("EXAM FREQUENCY & PAST QUESTIONS")
@@ -475,6 +589,8 @@ with tab_pyq:
 
                     if st.button("Draft Model Answer", key=f"draft_btn_{q_item['id']}_{idx}"):
                         try:
+                            from core.generator import generate_marks_model_answer
+
                             q_chunks, q_sim = retrieve_with_lazy_ocr(
                                 q_item["question"], top_k=3
                             )
@@ -494,5 +610,8 @@ with tab_pyq:
                             )
                             st.caption(f"Mode: **{mode_label}**")
                             st.markdown(drafted)
-                        except (ClientError, ServerError, ValidationError, ValueError, RuntimeError) as e:
-                            _handle_api_error(e)
+                        except Exception as e:
+                            if _is_handled_error(e):
+                                _handle_api_error(e)
+                            else:
+                                raise

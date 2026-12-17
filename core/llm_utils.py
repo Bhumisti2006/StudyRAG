@@ -1,19 +1,24 @@
+from __future__ import annotations
+
 import os
 import random
 import re
 import threading
 import time
+from typing import TYPE_CHECKING
 from dotenv import load_dotenv
-from google import genai
-from google.genai import types
-from google.genai.errors import ServerError, ClientError
+
+if TYPE_CHECKING:
+    from google import genai
+    from google.genai import types
 
 load_dotenv()
-_CLIENT: genai.Client | None = None
+
+_CLIENT: "genai.Client | None" = None
 _CLIENT_LOCK = threading.Lock()
 
 
-def get_genai_client() -> genai.Client:
+def get_genai_client():
     """Lazily initializes the Gemini client from env vars or Streamlit secrets."""
     global _CLIENT
     if _CLIENT is not None:
@@ -33,6 +38,8 @@ def get_genai_client() -> genai.Client:
             raise RuntimeError(
                 "GEMINI_API_KEY is not set. Add GEMINI_API_KEY to your .env file, environment variables, or Streamlit secrets."
             )
+        from google import genai
+
         _CLIENT = genai.Client(api_key=api_key)
         return _CLIENT
 
@@ -62,9 +69,11 @@ def _extract_retry_delay(err_msg: str, default: float = 12.0) -> float:
 
 def _build_fast_config(
     model_name: str,
-    config: types.GenerateContentConfig | None,
-) -> types.GenerateContentConfig:
+    config: "types.GenerateContentConfig | None",
+):
     """Disables hidden thinking tokens on gemini-2.5-flash to cut 2-5s latency per call."""
+    from google.genai import types
+
     cfg = config.model_copy() if config is not None else types.GenerateContentConfig()
     if model_name == "gemini-2.5-flash" and getattr(cfg, "thinking_config", None) is None:
         cfg.thinking_config = types.ThinkingConfig(thinking_budget=0)
@@ -73,11 +82,13 @@ def _build_fast_config(
 
 def generate_with_retry(
     contents,
-    config: types.GenerateContentConfig | None = None,
+    config: "types.GenerateContentConfig | None" = None,
     model: str = PRIMARY_MODEL,
     retries: int = 5,
 ):
     """Paces requests under 15 RPM globally, disables thinking overhead, and retries 429/503."""
+    from google.genai.errors import ServerError, ClientError
+
     models_to_try = [model, FALLBACK_MODEL] if model != FALLBACK_MODEL else [model]
 
     for m in models_to_try:
@@ -103,11 +114,13 @@ def generate_with_retry(
 
 def generate_stream_with_retry(
     contents,
-    config: types.GenerateContentConfig | None = None,
+    config: "types.GenerateContentConfig | None" = None,
     model: str = PRIMARY_MODEL,
     retries: int = 3,
 ):
     """Streams response tokens while respecting rate limits, retrying 429/503, and falling back if needed."""
+    from google.genai.errors import ServerError, ClientError
+
     models_to_try = [model, FALLBACK_MODEL] if model != FALLBACK_MODEL else [model]
 
     for m in models_to_try:

@@ -1,5 +1,4 @@
 from collections import OrderedDict
-from google.genai import types
 from pydantic import BaseModel
 from core.vector_store import HybridStudyStore
 from core.llm_utils import generate_with_retry
@@ -101,6 +100,8 @@ Rules:
 - If the core concept of the question is covered or directly implied by the syllabus excerpts, set in_syllabus=True and identify the closest matched_topic.
 - If the question asks about an unrelated subject, external domain, or topic clearly absent from the syllabus, set in_syllabus=False.
 """
+    from google.genai import types
+
     res = generate_with_retry(
         contents=prompt,
         config=types.GenerateContentConfig(

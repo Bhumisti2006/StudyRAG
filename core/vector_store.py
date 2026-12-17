@@ -1,11 +1,7 @@
 from collections import OrderedDict
+import os
 import threading
 import time
-import chromadb
-from chromadb.config import Settings
-from google.genai import types
-from google.genai.errors import ServerError, ClientError
-from rank_bm25 import BM25Okapi
 from core.ingestion import ChunkRecord
 from core.llm_utils import get_genai_client
 
@@ -27,6 +23,9 @@ def get_embeddings(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> l
             if key in _QUERY_EMB_CACHE:
                 _QUERY_EMB_CACHE.move_to_end(key)
                 return [_QUERY_EMB_CACHE[key]]
+
+    from google.genai import types
+    from google.genai.errors import ServerError, ClientError
 
     vectors: list[list[float]] = []
     batch_size = 50
@@ -61,28 +60,43 @@ def get_embeddings(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> l
 
 class HybridStudyStore:
     def __init__(self, persist_dir: str = "./study_chroma_db"):
-        self.chroma = chromadb.PersistentClient(
-            path=persist_dir,
-            settings=Settings(allow_reset=True),
-        )
-        self.collection = self.chroma.get_or_create_collection(
-            name="studyrag_docs",
-            metadata={"hnsw:space": "cosine"},
-        )
+        self.persist_dir = persist_dir
+        self.chroma = None
+        self.collection = None
         self.notes_docs: list[dict] = []
-        self.bm25: BM25Okapi | None = None
+        self.bm25 = None
         self._version: int = 0
-        self._rebuild_bm25()
+        # Defer ChromaDB startup for brand-new empty workspaces; load immediately if DB already exists
+        if os.path.exists(os.path.join(persist_dir, "chroma.sqlite3")):
+            self._ensure_chroma()
+            self._rebuild_bm25()
+
+    def _ensure_chroma(self):
+        if self.chroma is None:
+            import chromadb
+            from chromadb.config import Settings
+
+            os.makedirs(self.persist_dir, exist_ok=True)
+            self.chroma = chromadb.PersistentClient(
+                path=self.persist_dir,
+                settings=Settings(allow_reset=True),
+            )
+            self.collection = self.chroma.get_or_create_collection(
+                name="studyrag_docs",
+                metadata={"hnsw:space": "cosine"},
+            )
+        return self.collection
 
     def clear_all(self):
-        try:
-            self.chroma.delete_collection("studyrag_docs")
-        except Exception:
-            self.chroma.reset()
-        self.collection = self.chroma.get_or_create_collection(
-            name="studyrag_docs",
-            metadata={"hnsw:space": "cosine"},
-        )
+        if self.chroma is not None:
+            try:
+                self.chroma.delete_collection("studyrag_docs")
+            except Exception:
+                self.chroma.reset()
+            self.collection = self.chroma.get_or_create_collection(
+                name="studyrag_docs",
+                metadata={"hnsw:space": "cosine"},
+            )
         self.notes_docs = []
         self.bm25 = None
         self._version += 1
@@ -93,9 +107,10 @@ class HybridStudyStore:
     def add_chunks(self, records: list[ChunkRecord]):
         if not records:
             return
+        collection = self._ensure_chroma()
         texts = [r.text for r in records]
         embeddings = get_embeddings(texts, task_type="RETRIEVAL_DOCUMENT")
-        self.collection.upsert(
+        collection.upsert(
             ids=[r.chunk_id for r in records],
             documents=texts,
             embeddings=embeddings,
@@ -108,9 +123,15 @@ class HybridStudyStore:
         self._rebuild_bm25()
 
     def _rebuild_bm25(self):
+        if self.collection is None:
+            self.notes_docs = []
+            self.bm25 = None
+            return
         existing = self.collection.get(where={"doc_type": "notes"})
         self.notes_docs = []
         if existing and existing["ids"]:
+            from rank_bm25 import BM25Okapi
+
             for i in range(len(existing["ids"])):
                 self.notes_docs.append(
                     {
@@ -125,6 +146,8 @@ class HybridStudyStore:
             self.bm25 = None
 
     def search_syllabus(self, query: str, top_k: int = 3) -> list[dict]:
+        if self.collection is None:
+            return []
         existing = self.collection.get(where={"doc_type": "syllabus"})
         syl_count = len(existing["ids"]) if existing and existing["ids"] else 0
         if syl_count == 0:
@@ -151,7 +174,7 @@ class HybridStudyStore:
 
     def hybrid_search_notes(self, query: str, top_k: int = 3) -> tuple[list[dict], float]:
         """Runs Dense Vector + BM25 search and merges via Reciprocal Rank Fusion (RRF)."""
-        if not self.notes_docs:
+        if not self.notes_docs or self.collection is None:
             return [], 0.0
 
         q_emb = get_embeddings([query], task_type="RETRIEVAL_QUERY")[0]

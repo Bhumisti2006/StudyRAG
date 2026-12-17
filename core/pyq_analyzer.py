@@ -1,24 +1,27 @@
+from functools import lru_cache
 import os
 import re
 import sqlite3
-from google.genai import types
-from pydantic import BaseModel
 from core.llm_utils import generate_with_retry
 
 
-class SyllabusTopicList(BaseModel):
-    topics: list[str]
+@lru_cache(maxsize=1)
+def _get_schemas():
+    from pydantic import BaseModel
 
+    class SyllabusTopicList(BaseModel):
+        topics: list[str]
 
-class ParsedQuestion(BaseModel):
-    year: int
-    question_text: str
-    marks: int
-    syllabus_topic: str
+    class ParsedQuestion(BaseModel):
+        year: int
+        question_text: str
+        marks: int
+        syllabus_topic: str
 
+    class PYQPaperExtraction(BaseModel):
+        questions: list[ParsedQuestion]
 
-class PYQPaperExtraction(BaseModel):
-    questions: list[ParsedQuestion]
+    return SyllabusTopicList, PYQPaperExtraction
 
 
 class PYQDatabase:
@@ -65,6 +68,9 @@ class PYQDatabase:
     def extract_and_save_syllabus_topics(self, raw_syllabus_text: str) -> list[str]:
         if not raw_syllabus_text or not raw_syllabus_text.strip():
             return []
+        from google.genai import types
+
+        SyllabusTopicList, _ = _get_schemas()
         prompt = (
             "Extract a clean, deduplicated list of distinct academic topics from this course syllabus.\n\n"
             f"{raw_syllabus_text[:15000]}"
@@ -96,6 +102,9 @@ class PYQDatabase:
     def parse_and_store_pyq(self, raw_pyq_text: str, default_year: int = 2025):
         if not raw_pyq_text or not raw_pyq_text.strip():
             return
+        from google.genai import types
+
+        _, PYQPaperExtraction = _get_schemas()
         topics = self.get_all_topics()
         topic_list_str = "\n".join([f"- {t}" for t in topics]) if topics else "General"
 

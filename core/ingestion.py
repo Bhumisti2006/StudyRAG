@@ -1,17 +1,21 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
 import os
 import re
 import sqlite3
 from statistics import median
-from typing import Callable
-import pymupdf
-from google.genai import types
-from pydantic import BaseModel
+from typing import TYPE_CHECKING, Callable
 from core.llm_utils import generate_with_retry
+
+if TYPE_CHECKING:
+    import pymupdf
 
 UPLOAD_DIR = "./uploaded_pdfs"
 
 
-class ChunkRecord(BaseModel):
+@dataclass
+class ChunkRecord:
     chunk_id: str
     text: str
     doc_type: str  # "notes" | "syllabus" | "pyq_temp"
@@ -181,6 +185,8 @@ def structure_aware_chunk(text: str, max_chunk_size: int = 1200, overlap: int = 
 
 
 def transcribe_image_bytes(image_bytes: bytes, mime_type: str = "image/png") -> str:
+    from google.genai import types
+
     prompt = (
         "Transcribe all handwritten or printed text in this image verbatim into clean Markdown. "
         "Use Markdown headings (#, ##, ###) for slide titles, topic headers, and subheaders. "
@@ -225,6 +231,8 @@ def process_study_file(
         return records
 
     if ext == ".pdf":
+        import pymupdf
+
         saved_path: str | None = None
         topic_words: set[str] = set()
         if doc_type == "pyq_temp" and course_keywords:
@@ -293,6 +301,8 @@ def process_pending_pages_batch(
     batch = lazy_queue.peek_next_batch(batch_size=batch_size)
     if not batch:
         return []
+
+    import pymupdf
 
     records: list[ChunkRecord] = []
     allowed_dir = os.path.abspath(lazy_queue.upload_dir) if lazy_queue.upload_dir else None

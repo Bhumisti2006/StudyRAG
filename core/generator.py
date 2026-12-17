@@ -2,7 +2,6 @@ from collections import OrderedDict
 import hashlib
 import re
 import threading
-from google.genai import types
 from core.llm_utils import generate_with_retry, generate_stream_with_retry
 
 CITATION_PATTERN = re.compile(r"\[([^\[\]]+?),\s*Page\s*(\d+)\]", re.IGNORECASE)
@@ -180,6 +179,8 @@ def generate_grounded_answer(
         if cached is not None:
             return cached
 
+    from google.genai import types
+
     context_block = format_context(chunks)
     system_instruction = (
         "You are StudyRAG, a strict, verifiable academic study assistant. "
@@ -215,6 +216,8 @@ def generate_grounded_answer_stream(
     if cached is not None:
         yield cached
         return
+
+    from google.genai import types
 
     context_block = format_context(chunks)
     system_instruction = (
@@ -296,6 +299,8 @@ def generate_marks_model_answer(
             f"Exam Question ({marks} Marks): {question}\n\n"
             f"Formatting Rubric:\n{rubric}"
         )
+
+    from google.genai import types
 
     res = generate_with_retry(
         contents=prompt,
