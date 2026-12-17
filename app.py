@@ -364,21 +364,18 @@ with st.sidebar:
                             st.write(f"Notes queued ({time.perf_counter() - t0:.1f}s)")
 
                     if pyq_files:
-                        course_topics = pyq_db.get_all_topics()
                         for pf in pyq_files:
                             t0 = time.perf_counter()
                             st.write(f"Extracting PYQs: `{pf.name}`...")
-                            pyq_chunks = process_study_file(
+                            added = pyq_db.extract_pyqs_from_file(
                                 pf.getvalue(),
                                 pf.name,
-                                doc_type="pyq_temp",
-                                course_keywords=course_topics,
-                                upload_dir=upload_dir,
+                                default_year=int(default_year),
+                                progress_cb=st.write,
                             )
-                            raw_pyq = "\n\n".join(c.text for c in pyq_chunks)
-                            if raw_pyq.strip():
-                                pyq_db.parse_and_store_pyq(raw_pyq, default_year=int(default_year))
-                            st.write(f"PYQs extracted ({time.perf_counter() - t0:.1f}s)")
+                            st.write(
+                                f"PYQs extracted: {added} new question(s) ({time.perf_counter() - t0:.1f}s)"
+                            )
 
                     status.update(
                         label=f"Workspace indexed in {time.perf_counter() - t_start:.1f}s!",

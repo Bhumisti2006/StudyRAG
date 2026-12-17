@@ -2,6 +2,7 @@ from functools import lru_cache
 import os
 import re
 import sqlite3
+from typing import Callable
 from core.llm_utils import generate_with_retry
 
 
@@ -99,9 +100,53 @@ class PYQDatabase:
         cur.execute("SELECT topic FROM syllabus_topics ORDER BY id ASC")
         return [row[0] for row in cur.fetchall()]
 
-    def parse_and_store_pyq(self, raw_pyq_text: str, default_year: int = 2025):
+    def _build_pyq_prompt(self, topic_list_str: str, default_year: int, text_body: str | None = None) -> str:
+        header = (
+            "Extract exam questions from this Past Year Question Paper.\n"
+            f"IMPORTANT FILTER: Only extract questions that belong to the course covered by this Syllabus Topic List:\n"
+            f"{topic_list_str}\n\n"
+            "Skip any exam sections, cover pages, or questions from unrelated subjects if the syllabus specifies a single course.\n"
+            "If no matching questions appear on these pages, return an empty questions list.\n\n"
+            "For each matching question:\n"
+            f"1. Identify the exam year (use {default_year} if not explicitly printed on that paper).\n"
+            "2. Extract the full question text cleanly.\n"
+            "3. Extract the marks allocated (default to 5 if not specified).\n"
+            "4. Map it to the single closest matching topic from the Syllabus Topic List above.\n"
+        )
+        if text_body is not None:
+            return f"{header}\nPaper Text:\n{text_body}\n"
+        return header
+
+    def _insert_questions(self, questions) -> int:
+        cur = self.conn.cursor()
+        inserted = 0
+        for q in questions:
+            q_text = q.question_text.strip()
+            q_topic = q.syllabus_topic.strip()
+            if not q_text:
+                continue
+            cur.execute(
+                """
+                SELECT 1 FROM pyq_bank
+                WHERE year = ? AND LOWER(TRIM(question_text)) = LOWER(?) AND LOWER(TRIM(syllabus_topic)) = LOWER(?)
+                LIMIT 1
+                """,
+                (q.year, q_text, q_topic),
+            )
+            if cur.fetchone():
+                continue
+            cur.execute(
+                "INSERT OR IGNORE INTO pyq_bank (year, question_text, marks, syllabus_topic) VALUES (?, ?, ?, ?)",
+                (q.year, q_text, q.marks, q_topic),
+            )
+            if cur.rowcount > 0:
+                inserted += 1
+        self.conn.commit()
+        return inserted
+
+    def parse_and_store_pyq(self, raw_pyq_text: str, default_year: int = 2025) -> int:
         if not raw_pyq_text or not raw_pyq_text.strip():
-            return
+            return 0
         from google.genai import types
 
         _, PYQPaperExtraction = _get_schemas()
@@ -114,23 +159,9 @@ class PYQDatabase:
             for i in range(0, len(raw_pyq_text), chunk_size)
         ]
 
-        cur = self.conn.cursor()
+        total_inserted = 0
         for chunk in text_chunks:
-            prompt = f"""Extract exam questions from this Past Year Question Paper text.
-IMPORTANT FILTER: Only extract questions that belong to the course covered by this Syllabus Topic List:
-{topic_list_str}
-
-Skip any exam sections or questions from unrelated subjects if the syllabus specifies a single course.
-
-For each matching question:
-1. Identify the exam year (use {default_year} if not explicitly printed on that paper).
-2. Extract the full question text cleanly.
-3. Extract the marks allocated (default to 5 if not specified).
-4. Map it to the single closest matching topic from the Syllabus Topic List above.
-
-Paper Text:
-{chunk}
-"""
+            prompt = self._build_pyq_prompt(topic_list_str, default_year, text_body=chunk)
             res = generate_with_retry(
                 contents=prompt,
                 config=types.GenerateContentConfig(
@@ -142,26 +173,146 @@ Paper Text:
             if not res or not res.text:
                 continue
             extracted = PYQPaperExtraction.model_validate_json(res.text)
-            for q in extracted.questions:
-                q_text = q.question_text.strip()
-                q_topic = q.syllabus_topic.strip()
-                if not q_text:
-                    continue
-                cur.execute(
-                    """
-                    SELECT 1 FROM pyq_bank
-                    WHERE year = ? AND LOWER(TRIM(question_text)) = LOWER(?) AND LOWER(TRIM(syllabus_topic)) = LOWER(?)
-                    LIMIT 1
-                    """,
-                    (q.year, q_text, q_topic),
+            total_inserted += self._insert_questions(extracted.questions)
+        return total_inserted
+
+    def extract_pyqs_from_file(
+        self,
+        file_bytes: bytes,
+        filename: str,
+        default_year: int = 2025,
+        pages_per_batch: int = 12,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> int:
+        """
+        Single-pass PYQ extractor:
+        - Embedded-text PDF pages are extracted locally with PyMuPDF + keyword-filtered, then parsed in text chunks.
+        - Scanned PDF pages are sliced into compact multi-page sub-PDF batches (12 pages/call) and sent
+          directly to Gemini Vision -> PYQPaperExtraction JSON (1 pass instead of 1 OCR call per page + parse).
+        - Image uploads are parsed in 1 direct Vision -> JSON call.
+        """
+        from google.genai import types
+
+        _, PYQPaperExtraction = _get_schemas()
+        ext = os.path.splitext(filename)[1].lower()
+        topics = self.get_all_topics()
+        topic_list_str = "\n".join([f"- {t}" for t in topics]) if topics else "General"
+
+        if ext in (".png", ".jpg", ".jpeg", ".webp"):
+            mime = "image/jpeg" if ext in (".jpg", ".jpeg") else f"image/{ext.lstrip('.')}"
+            prompt = self._build_pyq_prompt(topic_list_str, default_year)
+            res = generate_with_retry(
+                contents=[types.Part.from_bytes(data=file_bytes, mime_type=mime), prompt],
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                    response_schema=PYQPaperExtraction,
+                ),
+            )
+            if not res or not res.text:
+                return 0
+            extracted = PYQPaperExtraction.model_validate_json(res.text)
+            return self._insert_questions(extracted.questions)
+
+        if ext != ".pdf":
+            return 0
+
+        import pymupdf
+        from core.ingestion import extract_structured_markdown_from_page
+
+        topic_words = {
+            w.lower()
+            for t in topics
+            for w in re.findall(r"[a-zA-Z]{4,}", t)
+        }
+
+        text_segments: list[str] = []
+        scanned_indices: list[int] = []
+        total_inserted = 0
+
+        with pymupdf.open(stream=file_bytes, filetype="pdf") as doc:
+            total_pages = len(doc)
+            for page_idx in range(total_pages):
+                structured_md = extract_structured_markdown_from_page(doc[page_idx])
+                if len(structured_md) >= 60:
+                    if topic_words:
+                        page_lower = structured_md.lower()
+                        if not any(w in page_lower for w in topic_words):
+                            continue
+                    text_segments.append(structured_md)
+                else:
+                    scanned_indices.append(page_idx)
+
+            if text_segments:
+                if progress_cb:
+                    progress_cb(
+                        f"Parsing {len(text_segments)} text page(s) from `{filename}`..."
+                    )
+                total_inserted += self.parse_and_store_pyq(
+                    "\n\n".join(text_segments),
+                    default_year=default_year,
                 )
-                if cur.fetchone():
-                    continue
-                cur.execute(
-                    "INSERT OR IGNORE INTO pyq_bank (year, question_text, marks, syllabus_topic) VALUES (?, ?, ?, ?)",
-                    (q.year, q_text, q.marks, q_topic),
-                )
-        self.conn.commit()
+
+            if scanned_indices:
+                batches = [
+                    scanned_indices[i : i + pages_per_batch]
+                    for i in range(0, len(scanned_indices), pages_per_batch)
+                ]
+                prompt = self._build_pyq_prompt(topic_list_str, default_year)
+
+                for b_idx, batch_pages in enumerate(batches, 1):
+                    if progress_cb:
+                        progress_cb(
+                            f"Extracting scanned PYQs from `{filename}` — "
+                            f"batch {b_idx}/{len(batches)} (pages {batch_pages[0] + 1}–{batch_pages[-1] + 1} of {total_pages})..."
+                        )
+
+                    # Coalesce contiguous page indices for fast zero-reencode sub-PDF slicing
+                    sub_doc = pymupdf.open()
+                    try:
+                        run_start = batch_pages[0]
+                        run_end = batch_pages[0]
+                        for p_idx in batch_pages[1:]:
+                            if p_idx == run_end + 1:
+                                run_end = p_idx
+                            else:
+                                sub_doc.insert_pdf(doc, from_page=run_start, to_page=run_end)
+                                run_start = run_end = p_idx
+                        sub_doc.insert_pdf(doc, from_page=run_start, to_page=run_end)
+                        sub_bytes = sub_doc.tobytes(deflate=True)
+                    finally:
+                        sub_doc.close()
+
+                    if len(sub_bytes) <= 12 * 1024 * 1024:
+                        contents = [
+                            types.Part.from_bytes(data=sub_bytes, mime_type="application/pdf"),
+                            prompt,
+                        ]
+                    else:
+                        # Fallback for unusually large uncompressed scans: compact 90-DPI JPEGs
+                        parts = [
+                            types.Part.from_bytes(
+                                data=doc[p_idx].get_pixmap(dpi=90).tobytes("jpeg", jpg_quality=70),
+                                mime_type="image/jpeg",
+                            )
+                            for p_idx in batch_pages
+                        ]
+                        contents = [*parts, prompt]
+
+                    res = generate_with_retry(
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            temperature=0.0,
+                            response_mime_type="application/json",
+                            response_schema=PYQPaperExtraction,
+                        ),
+                    )
+                    if not res or not res.text:
+                        continue
+                    extracted = PYQPaperExtraction.model_validate_json(res.text)
+                    total_inserted += self._insert_questions(extracted.questions)
+
+        return total_inserted
 
     def get_topic_frequencies(self) -> list[dict]:
         cur = self.conn.cursor()

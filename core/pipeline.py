@@ -40,10 +40,12 @@ class StudyRAGPipeline:
         self.store.add_chunks(chunks)
         return len(chunks)
 
-    def ingest_pyq(self, file_bytes: bytes, filename: str, default_year: int = 2024):
-        chunks = process_study_file(file_bytes, filename, doc_type="pyq_temp")
-        full_text = "\n".join(c.text for c in chunks)
-        self.pyq_db.parse_and_store_pyq(full_text, default_year=default_year)
+    def ingest_pyq(self, file_bytes: bytes, filename: str, default_year: int = 2024) -> int:
+        return self.pyq_db.extract_pyqs_from_file(
+            file_bytes,
+            filename,
+            default_year=default_year,
+        )
 
     # --- ONLINE RETRIEVAL & GENERATION PIPELINE ---
     def run_query(self, query: str, top_k: int = 5) -> RAGResponse:
