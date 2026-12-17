@@ -79,8 +79,8 @@ StudyRAG/
 
 ---
 
-# RAG Concepts
-```
+## RAG Concepts
+
 
 | Concept | Where Implemented | Exact Implementation Details |
 | --- | --- | --- |
