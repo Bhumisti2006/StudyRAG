@@ -79,6 +79,8 @@ StudyRAG/
 
 ---
 
+### RAG Concepts
+
 | Concept | Where Implemented | Exact Implementation Details |
 | --- | --- | --- |
 | Multimodal Document Ingestion | core/ingestion.py | Dual-path PDF parser: PyMuPDF font-analysis for digital PDFs + Gemini Vision OCR for handwritten/scanned PDFs & images. |
